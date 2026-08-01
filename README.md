@@ -1,19 +1,45 @@
 # Hatch & Wipeout AutoCAD Tool
 
-Tiện ích AutoCAD hỗ trợ tạo Hatch Solid và Wipeout tự động bên trong các Block Reference được chọn.
+Tiện ích AutoCAD tạo Solid Hatch và Wipeout theo đường biên hình học của
+Block Reference được chọn.
 
-## Các tính năng chính
+## Yêu cầu
 
-1. **Lệnh TH (Block Hatch)**
-   * Chọn các đối tượng Block Reference trong bản vẽ.
-   * Tự động tạo Hatch Solid theo hình bao lồi (Convex Hull) trực tiếp bên trong định nghĩa của Block (Block Definition).
+- AutoCAD 2024 64-bit (`R24.3`).
+- Windows và .NET Framework 4.8.
 
-2. **Lệnh TW (Block Wipeout)**
-   * Chọn các đối tượng Block Reference trong bản vẽ.
-   * Tự động tính toán ranh giới hình học từ các đường cong (Curves) bên trong Block (bao gồm cả phân tích Region từ các đường khép kín và hở) để tạo đối tượng Wipeout che nền trực tiếp bên trong định nghĩa của Block (Block Definition).
+## Lệnh
 
-## Giao diện Ribbon
+- `TH` — thu thập các Curve hiển thị trong block và nested block, tìm đường
+  biên ngoài rồi tạo Solid Hatch trên layer `TH_Hatch`.
+- `TW` — dùng cùng Boundary Engine để tạo Wipeout trên layer `TH_Wipeout`.
+- `XH` — xóa toàn bộ Hatch/Wipeout trong block, bao gồm cả kết quả của plugin
+  và Hatch/Wipeout có sẵn của người dùng.
 
-Tiện ích tự động tích hợp một bảng điều khiển trên thanh Ribbon sau khi được load thành công vào AutoCAD:
-* **Nút Block Hatch**: Gọi lệnh `TH` để tạo Hatch Solid.
-* **Nút Block Wipeout**: Gọi lệnh `TW` để tạo Wipeout che nền.
+Mỗi block definition chỉ được xử lý một lần trong một lần chạy. Kết quả đã có
+trên layer tương ứng sẽ được giữ nguyên để tránh tạo trùng.
+
+Dynamic block và Xref được bỏ qua có thông báo vì không thể chỉnh sửa definition
+của chúng một cách an toàn mà vẫn bảo toàn từng trạng thái stretch/visibility.
+
+## Ribbon
+
+Plugin tự động thêm tab **TH Tools** với ba nút **Block Hatch**,
+**Block Wipeout** và **Xóa Hatch/Wipeout**.
+
+## Build và đóng gói
+
+```powershell
+dotnet build HatchWipeout\HatchWipeout.csproj -c Release
+```
+
+Sau khi build Release, biên dịch `setup.iss` bằng Inno Setup để tạo installer.
+Build thông thường cũng triển khai bundle vào thư mục
+`%AppData%\Autodesk\ApplicationPlugins\HatchWipeout.bundle`.
+
+Kiểm tra hồi quy và benchmark phần fragmentation ngoài AutoCAD:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\tools\Test-BoundaryEngine.ps1 -Configuration Release
+```

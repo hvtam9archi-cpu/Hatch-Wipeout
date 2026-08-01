@@ -4,6 +4,7 @@ using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Runtime;
 using HatchWipeout.Logic;
 using System;
+using System.Collections.Generic;
 
 [assembly: CommandClass(typeof(HatchWipeout.Commands.Commands))]
 
@@ -46,11 +47,14 @@ namespace HatchWipeout.Commands
                     {
                         int processedCount = BlockHatchLogic.Execute(db, tr, objectIds);
                         
-                        // Cập nhật hiển thị (Graphics) cho toàn bộ các Block Reference được chọn
+                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
+                        var notifiedBtrs = new HashSet<ObjectId>();
                         foreach (ObjectId blockRefId in objectIds)
                         {
                             var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef != null)
+                            if (blockRef == null) continue;
+                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
+                            if (notifiedBtrs.Add(btrId))
                             {
                                 blockRef.RecordGraphicsModified(true);
                             }
@@ -104,11 +108,14 @@ namespace HatchWipeout.Commands
                     {
                         int processedCount = BlockWipeoutLogic.Execute(db, tr, objectIds);
 
-                        // Cập nhật hiển thị (Graphics) cho toàn bộ các Block Reference được chọn
+                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
+                        var notifiedBtrs = new HashSet<ObjectId>();
                         foreach (ObjectId blockRefId in objectIds)
                         {
                             var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef != null)
+                            if (blockRef == null) continue;
+                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
+                            if (notifiedBtrs.Add(btrId))
                             {
                                 blockRef.RecordGraphicsModified(true);
                             }
@@ -130,7 +137,7 @@ namespace HatchWipeout.Commands
         }
 
         /// <summary>
-        /// Lệnh XH: Chọn Block Reference → xóa Hatch và Wipeout bên trong Block Definition.
+        /// Lệnh XH: Chọn Block Reference → xóa toàn bộ Hatch/Wipeout trong Block Definition.
         /// </summary>
         [CommandMethod("XH")]
         public void BlockRemoveHatchWipeoutCommand()
@@ -163,11 +170,14 @@ namespace HatchWipeout.Commands
                     {
                         int processedCount = BlockRemoveHatchWipeoutLogic.Execute(db, tr, objectIds);
 
-                        // Cập nhật hiển thị (Graphics) cho toàn bộ các Block Reference được chọn
+                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
+                        var notifiedBtrs = new HashSet<ObjectId>();
                         foreach (ObjectId blockRefId in objectIds)
                         {
                             var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef != null)
+                            if (blockRef == null) continue;
+                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
+                            if (notifiedBtrs.Add(btrId))
                             {
                                 blockRef.RecordGraphicsModified(true);
                             }

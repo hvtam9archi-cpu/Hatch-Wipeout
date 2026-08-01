@@ -1,6 +1,7 @@
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Runtime;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,26 +12,59 @@ namespace HatchWipeout.Logic
     {
         public static int Execute(Database db, Transaction tr, ObjectId[] selectedBlockRefIds)
         {
-            var uniqueBlockRecordIds = new HashSet<ObjectId>();
+            var ed = Application.DocumentManager.MdiActiveDocument?.Editor;
 
+            var uniqueBlockRecordIds = new HashSet<ObjectId>();
             foreach (ObjectId blockRefId in selectedBlockRefIds)
             {
                 var blockRef = tr.GetObject(blockRefId, OpenMode.ForRead) as BlockReference;
                 if (blockRef == null) continue;
 
-                ObjectId blockRecordId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
+                ObjectId blockRecordId;
+                string skipReason;
+                if (!BlockGeometryHelper.TryGetEditableBlockTableRecordId(
+                    blockRef, tr, out blockRecordId, out skipReason))
+                {
+                    ed?.WriteMessage($"\n  - Bỏ qua block: {skipReason}.");
+                    continue;
+                }
                 uniqueBlockRecordIds.Add(blockRecordId);
             }
 
             int processedCount = 0;
 
-            foreach (ObjectId blockRecordId in uniqueBlockRecordIds)
+            using (var progress = new ProgressMeter())
             {
-                var blockRecord = tr.GetObject(blockRecordId, OpenMode.ForWrite) as BlockTableRecord;
-                if (blockRecord == null) continue;
+                progress.Start($"Đang tạo Wipeout cho {uniqueBlockRecordIds.Count} block definition...");
+                progress.SetLimit(uniqueBlockRecordIds.Count);
 
-                bool success = ProcessBlockRecord(blockRecord, tr, db);
-                if (success) processedCount++;
+                foreach (ObjectId blockRecordId in uniqueBlockRecordIds)
+                {
+                    // Kiểm tra cancellation
+                    if (BlockGeometryHelper.IsUserBreak())
+                    {
+                        ed?.WriteMessage("\n  - Đã hủy bởi người dùng.");
+                        break;
+                    }
+
+                    progress.MeterProgress();
+
+                    var blockRecord = tr.GetObject(blockRecordId, OpenMode.ForWrite) as BlockTableRecord;
+                    if (blockRecord == null) continue;
+
+                    // Caching: bỏ qua nếu block đã có Wipeout trên layer TH_Wipeout
+                    if (BlockGeometryHelper.HasExistingResult<Wipeout>(
+                        blockRecord, tr, "TH_Wipeout"))
+                    {
+                        ed?.WriteMessage($"\n  - Block '{blockRecord.Name}' đã có Wipeout, bỏ qua.");
+                        continue;
+                    }
+
+                    bool success = ProcessBlockRecord(blockRecord, tr, db);
+                    if (success) processedCount++;
+                }
+
+                progress.Stop();
             }
 
             return processedCount;
@@ -41,6 +75,8 @@ namespace HatchWipeout.Logic
             var ed = Application.DocumentManager.MdiActiveDocument.Editor;
             ed.WriteMessage($"\n[TW] Xử lý block: {blockRecord.Name}");
 
+            var sw = Stopwatch.StartNew();
+
             var allCurves = new List<Curve>();
             BlockGeometryHelper.CollectCurvesFromBlock(blockRecord, tr, Matrix3d.Identity, allCurves);
 
@@ -49,13 +85,14 @@ namespace HatchWipeout.Logic
                 ed.WriteMessage($"\n  - Không tìm thấy đối tượng hợp lệ trong block.");
                 return false;
             }
-            ed.WriteMessage($"\n  - Thu thập được {allCurves.Count} đối tượng dạng đường.");
+            ed.WriteMessage($"\n  - Thu thập được {allCurves.Count} đối tượng dạng đường ({sw.ElapsedMilliseconds}ms).");
 
             bool result = false;
             try
             {
+                sw.Restart();
                 List<Seg2d> segments = BoundaryEngine.DiscretizeCurves(allCurves);
-                ed.WriteMessage($"\n  - Discretize: {segments.Count} đoạn thẳng.");
+                ed.WriteMessage($"\n  - Discretize: {segments.Count} đoạn thẳng ({sw.ElapsedMilliseconds}ms).");
 
                 if (segments.Count < 3)
                 {
@@ -63,9 +100,11 @@ namespace HatchWipeout.Logic
                     return false;
                 }
 
+                sw.Restart();
                 List<Seg2d> fragmented = BoundaryEngine.FragmentAtIntersections(segments);
-                ed.WriteMessage($"\n  - Fragment: {fragmented.Count} đoạn sau bẻ gãy.");
+                ed.WriteMessage($"\n  - Fragment: {fragmented.Count} đoạn sau bẻ gãy ({sw.ElapsedMilliseconds}ms).");
 
+                sw.Restart();
                 List<List<Point2d>> boundaries = BoundaryEngine.FindAllOuterBoundaries(fragmented);
 
                 if (boundaries.Count == 0)
@@ -74,16 +113,19 @@ namespace HatchWipeout.Logic
                     return false;
                 }
 
-                ed.WriteMessage($"\n  - Tìm được {boundaries.Count} đường biên ngoài.");
+                ed.WriteMessage($"\n  - Tìm được {boundaries.Count} đường biên ngoài ({sw.ElapsedMilliseconds}ms).");
+
+                // Lọc boundary lồng nhau — TRƯỚC ĐÂY THIẾU bước này, gây tạo Wipeout thừa
+                var filteredBoundaries = BlockGeometryHelper.FilterNestedBoundaries(boundaries);
 
                 int wipeoutCount = 0;
-                foreach (var boundary in boundaries)
+                foreach (var data in filteredBoundaries)
                 {
-                    if (boundary.Count < 3) continue;
+                    if (data.IsRemoved) continue;
 
                     try
                     {
-                        CreateWipeoutFromPoints(blockRecord, tr, db, boundary);
+                        CreateWipeoutFromPoints(blockRecord, tr, db, data.Points);
                         wipeoutCount++;
                     }
                     catch (System.Exception ex)
@@ -120,6 +162,9 @@ namespace HatchWipeout.Logic
         private static void CreateWipeoutFromPoints(
             BlockTableRecord blockRecord, Transaction tr, Database db, List<Point2d> points)
         {
+            if (points == null || points.Count < 3)
+                throw new ArgumentException("Boundary Wipeout phải có ít nhất 3 điểm.", nameof(points));
+
             var wipeoutPoints = new Point2dCollection();
             foreach (var pt in points)
             {
@@ -133,18 +178,46 @@ namespace HatchWipeout.Logic
                 wipeoutPoints.Add(wipeoutPoints[0]);
             }
 
-            var wipeout = new Wipeout();
-            wipeout.SetDatabaseDefaults(db);
-            wipeout.SetFrom(wipeoutPoints, Vector3d.ZAxis);
+            Wipeout wipeout = null;
+            try
+            {
+                ObjectId layerId = BlockGeometryHelper.GetOrCreateLayer(db, tr, "TH_Wipeout");
+                if (layerId.IsNull)
+                    throw new InvalidOperationException("Không thể tạo hoặc mở layer TH_Wipeout.");
 
-            // Sử dụng layer riêng cho Wipeout
-            BlockGeometryHelper.GetOrCreateLayer(db, tr, "TH_Wipeout");
-            wipeout.Layer = "TH_Wipeout";
+                wipeout = new Wipeout();
+                wipeout.SetDatabaseDefaults(db);
+                wipeout.LayerId = layerId;
+                wipeout.SetFrom(wipeoutPoints, Vector3d.ZAxis);
 
-            ObjectId wipeoutId = blockRecord.AppendEntity(wipeout);
-            tr.AddNewlyCreatedDBObject(wipeout, true);
+                ObjectId wipeoutId = blockRecord.AppendEntity(wipeout);
+                tr.AddNewlyCreatedDBObject(wipeout, true);
 
-            BlockGeometryHelper.SetDrawOrderToBottom(blockRecord, tr, wipeoutId);
+                BlockGeometryHelper.SetDrawOrderToBottom(blockRecord, tr, wipeoutId);
+            }
+            catch
+            {
+                if (wipeout != null)
+                {
+                    try
+                    {
+                        if (!wipeout.ObjectId.IsNull)
+                        {
+                            if (!wipeout.IsErased)
+                                wipeout.Erase();
+                        }
+                        else if (!wipeout.IsDisposed)
+                        {
+                            wipeout.Dispose();
+                        }
+                    }
+                    catch (System.Exception ex)
+                    {
+                        Debug.WriteLine($"[TH Tools] Cleanup failed Wipeout error: {ex.Message}");
+                    }
+                }
+                throw;
+            }
         }
     }
 }

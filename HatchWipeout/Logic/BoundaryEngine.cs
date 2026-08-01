@@ -48,8 +48,8 @@ namespace HatchWipeout.Logic
     /// <summary>
     /// Core boundary extraction engine implementing a 3-phase algorithm:
     /// <list type="number">
-    ///   <item><description><b>Discretization</b> — Converts all Curve entities into straight segments (60 segments per curve).</description></item>
-    ///   <item><description><b>Fragmentation</b> — Finds all intersection points (cross + T-junction) using a Spatial Grid for near O(n√n) performance, then splits segments at those points.</description></item>
+    ///   <item><description><b>Discretization</b> — Converts all Curve entities into straight segments (adaptive segment count).</description></item>
+    ///   <item><description><b>Fragmentation</b> — Finds all intersection points (cross + T-junction) using a bounded Spatial Grid, then splits segments at those points.</description></item>
     ///   <item><description><b>Boundary Walk</b> — Traces the outermost boundary face using (k+1) rule on sorted adjacency — always follows the RIGHT face (outer boundary).</description></item>
     /// </list>
     /// </summary>
@@ -57,7 +57,82 @@ namespace HatchWipeout.Logic
     {
         private const double Tol = 1e-6;
         private const double TolSq = Tol * Tol;
-        private const int ArcSegments = 60;
+
+        /// <summary>
+        /// Cache vector, độ dài và bounding box để mỗi cặp candidate không phải
+        /// tính lại cùng một dữ liệu nhiều lần.
+        /// </summary>
+        private struct SegmentData
+        {
+            public readonly Seg2d Segment;
+            public readonly double DX;
+            public readonly double DY;
+            public readonly double LengthSquared;
+            public readonly double MinX;
+            public readonly double MinY;
+            public readonly double MaxX;
+            public readonly double MaxY;
+
+            public SegmentData(Seg2d segment)
+            {
+                Segment = segment;
+                DX = segment.BX - segment.AX;
+                DY = segment.BY - segment.AY;
+                LengthSquared = DX * DX + DY * DY;
+                MinX = Math.Min(segment.AX, segment.BX);
+                MinY = Math.Min(segment.AY, segment.BY);
+                MaxX = Math.Max(segment.AX, segment.BX);
+                MaxY = Math.Max(segment.AY, segment.BY);
+            }
+        }
+
+        private struct Edge
+        {
+            public readonly int A;
+            public readonly int B;
+
+            public Edge(int a, int b)
+            {
+                A = a;
+                B = b;
+            }
+        }
+
+        // ── Adaptive Segmentation Parameters ──
+        private const int DefaultSegments = 60;    // Fallback cho generic curves
+        private const double MaxDeviation = 0.5;   // drawing units — sai số mục tiêu chord-to-arc
+        private const int MinSegments = 8;
+        private const int MaxSegments = 16384;     // Safety cap cho geometry cực lớn/bất thường
+
+        /// <summary>
+        /// Tính số segment tối ưu dựa trên chiều dài cung và bán kính cong.
+        /// Mục tiêu giữ sai số giữa chord và arc không vượt quá MaxDeviation.
+        /// Dùng công thức sagitta chính xác:
+        /// maxAngle = 2 × acos(1 - maxDeviation / radius).
+        /// MaxSegments là giới hạn an toàn, nên geometry cực lớn có thể chỉ đạt best-effort.
+        /// </summary>
+        private static int CalculateSegmentCount(double arcLength, double radius)
+        {
+            if (radius < Tol || arcLength < Tol) return MinSegments;
+
+            double ratio = MaxDeviation / radius;
+            double cosValue = Math.Max(-1.0, Math.Min(1.0, 1.0 - ratio));
+            double maxAngle = 2.0 * Math.Acos(cosValue);
+
+            // Tránh mất chính xác số thực khi radius rất lớn so với MaxDeviation.
+            if (maxAngle < 1e-12)
+                maxAngle = 2.0 * Math.Sqrt(2.0 * ratio);
+            if (maxAngle < 1e-12 || double.IsNaN(maxAngle))
+                return MaxSegments;
+
+            double sweep = arcLength / radius;
+            double required = Math.Ceiling(Math.Abs(sweep) / maxAngle);
+            if (double.IsNaN(required) || double.IsInfinity(required) ||
+                required >= MaxSegments)
+                return MaxSegments;
+
+            return Math.Max(MinSegments, (int)required);
+        }
 
         // ════════════════════════════════════════════════════════════════
         //  GIAI ĐOẠN 1: DISCRETIZATION
@@ -65,11 +140,16 @@ namespace HatchWipeout.Logic
 
         /// <summary>
         /// Chuyển toàn bộ danh sách Curve (đã flatten về mặt phẳng XY) thành các đoạn thẳng.
-        /// Mỗi đường cong được chia thành 60 đoạn thẳng liên tiếp.
+        /// Mỗi đường cong được chia thành số đoạn thẳng adaptive dựa trên kích thước thực tế.
         /// </summary>
         public static List<Seg2d> DiscretizeCurves(List<Curve> curves)
         {
-            var result = new List<Seg2d>(curves.Count * ArcSegments);
+            // 4 segment/curve phù hợp hơn cho block thiên về Line/Polyline và tránh
+            // reserve gấp 60 lần khi phần lớn curve chỉ sinh một segment.
+            int initialCapacity = curves.Count <= int.MaxValue / 4
+                ? Math.Max(curves.Count * 4, 16)
+                : curves.Count;
+            var result = new List<Seg2d>(initialCapacity);
             foreach (var c in curves)
             {
                 if (c == null || c.IsDisposed) continue;
@@ -131,8 +211,8 @@ namespace HatchWipeout.Logic
         }
 
         /// <summary>
-        /// Chia cung tròn (xác định bởi 2 endpoint + bulge) thành 60 đoạn thẳng.
-        /// Sử dụng công thức lượng giác thuần túy.
+        /// Chia cung tròn (xác định bởi 2 endpoint + bulge) thành các đoạn thẳng.
+        /// Số lượng đoạn được tính adaptive dựa trên bán kính và chiều dài cung.
         /// </summary>
         private static void SubdivideArc(double x1, double y1, double x2, double y2,
                                           double bulge, List<Seg2d> output)
@@ -160,11 +240,26 @@ namespace HatchWipeout.Logic
             if (bulge > 0) { if (sweep <= Tol) sweep += Math.PI * 2; }
             else            { if (sweep >= -Tol) sweep -= Math.PI * 2; }
 
+            // Adaptive segment count dựa trên arc length và radius
+            int segCount = CalculateSegmentCount(r * Math.Abs(sweep), r);
+            double angleStep = sweep / segCount;
+
             double px = x1, py = y1;
-            for (int k = 1; k <= ArcSegments; k++)
+            for (int k = 1; k <= segCount; k++)
             {
-                double a = sa + sweep * k / ArcSegments;
-                double qx = cx + r * Math.Cos(a), qy = cy + r * Math.Sin(a);
+                double qx, qy;
+                if (k == segCount)
+                {
+                    // Giữ endpoint gốc tuyệt đối để các curve nối nhau vẫn snap chính xác.
+                    qx = x2;
+                    qy = y2;
+                }
+                else
+                {
+                    double a = sa + angleStep * k;
+                    qx = cx + r * Math.Cos(a);
+                    qy = cy + r * Math.Sin(a);
+                }
                 output.Add(new Seg2d(px, py, qx, qy));
                 px = qx; py = qy;
             }
@@ -173,11 +268,23 @@ namespace HatchWipeout.Logic
         private static void DiscretizeCircle(Circle ci, List<Seg2d> output)
         {
             double cx = ci.Center.X, cy = ci.Center.Y, r = ci.Radius;
+            int segCount = CalculateSegmentCount(2.0 * Math.PI * r, r);
+            double angleStep = Math.PI * 2.0 / segCount;
             double px = cx + r, py = cy;
-            for (int k = 1; k <= ArcSegments; k++)
+            for (int k = 1; k <= segCount; k++)
             {
-                double a = Math.PI * 2 * k / ArcSegments;
-                double qx = cx + r * Math.Cos(a), qy = cy + r * Math.Sin(a);
+                double qx, qy;
+                if (k == segCount)
+                {
+                    qx = cx + r;
+                    qy = cy;
+                }
+                else
+                {
+                    double a = angleStep * k;
+                    qx = cx + r * Math.Cos(a);
+                    qy = cy + r * Math.Sin(a);
+                }
                 output.Add(new Seg2d(px, py, qx, qy));
                 px = qx; py = qy;
             }
@@ -190,11 +297,24 @@ namespace HatchWipeout.Logic
             double sweep = ea - sa;
             if (sweep <= 0) sweep += Math.PI * 2;
 
-            double px = cx + r * Math.Cos(sa), py = cy + r * Math.Sin(sa);
-            for (int k = 1; k <= ArcSegments; k++)
+            int segCount = CalculateSegmentCount(r * sweep, r);
+            double angleStep = sweep / segCount;
+
+            double px = arc.StartPoint.X, py = arc.StartPoint.Y;
+            for (int k = 1; k <= segCount; k++)
             {
-                double a = sa + sweep * k / ArcSegments;
-                double qx = cx + r * Math.Cos(a), qy = cy + r * Math.Sin(a);
+                double qx, qy;
+                if (k == segCount)
+                {
+                    qx = arc.EndPoint.X;
+                    qy = arc.EndPoint.Y;
+                }
+                else
+                {
+                    double a = sa + angleStep * k;
+                    qx = cx + r * Math.Cos(a);
+                    qy = cy + r * Math.Sin(a);
+                }
                 output.Add(new Seg2d(px, py, qx, qy));
                 px = qx; py = qy;
             }
@@ -217,10 +337,20 @@ namespace HatchWipeout.Logic
             double range = ep - sp;
             if (Math.Abs(range) < Tol) return;
 
+            // Cận bảo thủ: tốc độ tham số tối đa = bán trục lớn; bán kính cong
+            // nhỏ nhất của ellipse = b²/a. Cách này tránh thiếu segment ở ellipse dẹt.
+            double majorRadius = Math.Max(semiA, semiB);
+            double minorRadius = Math.Min(semiA, semiB);
+            if (minorRadius < Tol) return;
+            double maxArcLength = majorRadius * Math.Abs(range);
+            double minCurvatureRadius = minorRadius * minorRadius / majorRadius;
+            int segCount = CalculateSegmentCount(maxArcLength, minCurvatureRadius);
+            double parameterStep = range / segCount;
+
             double px = 0, py = 0;
-            for (int k = 0; k <= ArcSegments; k++)
+            for (int k = 0; k <= segCount; k++)
             {
-                double t = sp + range * k / ArcSegments;
+                double t = k == segCount ? ep : sp + parameterStep * k;
                 double lx = semiA * Math.Cos(t), ly = semiB * Math.Sin(t);
                 double qx = ccx + lx * ux + ly * vx;
                 double qy = ccy + lx * uy + ly * vy;
@@ -230,7 +360,8 @@ namespace HatchWipeout.Logic
         }
 
         /// <summary>
-        /// Fallback cho Spline và các loại Curve khác: dùng GetPointAtParameter chia đều 60 phần.
+        /// Fallback cho Spline và các loại Curve khác: dùng GetPointAtParameter chia đều.
+        /// Giữ DefaultSegments vì không thể ước lượng bán kính cong chính xác.
         /// </summary>
         private static void DiscretizeGeneric(Curve curve, List<Seg2d> output)
         {
@@ -239,11 +370,12 @@ namespace HatchWipeout.Logic
                 double sp = curve.StartParam, ep = curve.EndParam;
                 double range = ep - sp;
                 if (Math.Abs(range) < Tol) return;
+                double parameterStep = range / DefaultSegments;
 
                 double px = 0, py = 0;
-                for (int k = 0; k <= ArcSegments; k++)
+                for (int k = 0; k <= DefaultSegments; k++)
                 {
-                    double param = sp + range * k / ArcSegments;
+                    double param = k == DefaultSegments ? ep : sp + parameterStep * k;
                     var pt = curve.GetPointAtParameter(param);
                     if (k > 0) output.Add(new Seg2d(px, py, pt.X, pt.Y));
                     px = pt.X; py = pt.Y;
@@ -262,7 +394,8 @@ namespace HatchWipeout.Logic
         /// <summary>
         /// Finds all intersection points between segment pairs (cross + T-intersection)
         /// and splits segments at those points.
-        /// Uses a Spatial Grid for near O(n√n) performance instead of brute-force O(n²).
+        /// Uses a bounded Spatial Grid; oversized segment boxes fall back to safe pair checks.
+        /// Precompute vector/AABB cho từng segment; split list chỉ được tạo khi cần.
         /// </summary>
         /// <param name="segs">Input segments (from discretization phase).</param>
         /// <returns>Fragmented segments — all original segments split at intersection points.</returns>
@@ -271,97 +404,134 @@ namespace HatchWipeout.Logic
             int n = segs.Count;
             if (n < 2) return new List<Seg2d>(segs);
 
-            var grid = new SpatialGrid(segs);
-            var splits = new List<double>[n];
-            for (int i = 0; i < n; i++) splits[i] = new List<double>();
+            var segmentData = new SegmentData[n];
+            for (int i = 0; i < n; i++)
+                segmentData[i] = new SegmentData(segs[i]);
 
-            var checkedPairs = new HashSet<long>();
+            var grid = new SpatialGrid(segmentData);
+            // Mảng lookup O(1), nhưng List chỉ allocate cho segment thực sự có split.
+            var splits = new List<double>[n];
 
             for (int i = 0; i < n; i++)
             {
                 foreach (int j in grid.GetCandidates(i))
                 {
                     if (j <= i) continue;
-                    long key = ((long)i << 32) | (uint)j;
-                    if (!checkedPairs.Add(key)) continue;
+
+                    ref SegmentData first = ref segmentData[i];
+                    ref SegmentData second = ref segmentData[j];
+                    if (!BoundsOverlap(ref first, ref second)) continue;
 
                     // Pass 1: Cross intersection (cả t và s đều nằm trong segment)
                     double ti, tj;
-                    if (CrossIntersect(segs[i], segs[j], out ti, out tj))
+                    if (CrossIntersect(ref first, ref second, out ti, out tj))
                     {
-                        splits[i].Add(ti);
-                        splits[j].Add(tj);
+                        GetOrCreateSplitList(splits, i).Add(ti);
+                        GetOrCreateSplitList(splits, j).Add(tj);
+                        continue; // Giao cắt nội bộ không thể đồng thời là T-junction.
                     }
 
                     // Pass 2: T-intersection (endpoint của segment này nằm trên interior segment kia)
-                    PointOnInterior(segs[j].AX, segs[j].AY, segs[i], splits[i]);
-                    PointOnInterior(segs[j].BX, segs[j].BY, segs[i], splits[i]);
-                    PointOnInterior(segs[i].AX, segs[i].AY, segs[j], splits[j]);
-                    PointOnInterior(segs[i].BX, segs[i].BY, segs[j], splits[j]);
+                    PointOnInterior(second.Segment.AX, second.Segment.AY, ref first, splits, i);
+                    PointOnInterior(second.Segment.BX, second.Segment.BY, ref first, splits, i);
+                    PointOnInterior(first.Segment.AX, first.Segment.AY, ref second, splits, j);
+                    PointOnInterior(first.Segment.BX, first.Segment.BY, ref second, splits, j);
                 }
             }
 
             // Chặt từng segment tại các điểm giao
-            var result = new List<Seg2d>(n * 2);
+            int initialCapacity = n <= int.MaxValue / 2 ? n * 2 : n;
+            var result = new List<Seg2d>(initialCapacity);
             for (int i = 0; i < n; i++)
             {
-                if (splits[i].Count == 0) { result.Add(segs[i]); continue; }
-                splits[i].Sort();
-                SplitSegment(segs[i], splits[i], result);
+                List<double> sl = splits[i];
+                if (sl == null) { result.Add(segs[i]); continue; }
+                sl.Sort();
+                SplitSegment(ref segmentData[i], sl, result);
             }
             return result;
         }
 
+        /// <summary>Helper: lấy hoặc tạo mới List split cho segment index.</summary>
+        private static List<double> GetOrCreateSplitList(List<double>[] splits, int idx)
+        {
+            var list = splits[idx];
+            if (list == null)
+            {
+                list = new List<double>(4);
+                splits[idx] = list;
+            }
+            return list;
+        }
+
+        private static bool BoundsOverlap(ref SegmentData first, ref SegmentData second)
+        {
+            return first.MaxX + Tol >= second.MinX && second.MaxX + Tol >= first.MinX &&
+                   first.MaxY + Tol >= second.MinY && second.MaxY + Tol >= first.MinY;
+        }
+
         /// <summary>Tìm giao điểm nội bộ (cả t và s nằm trong (0,1)).</summary>
-        private static bool CrossIntersect(Seg2d s1, Seg2d s2, out double t, out double s)
+        private static bool CrossIntersect(
+            ref SegmentData first, ref SegmentData second, out double t, out double s)
         {
             t = s = 0;
-            double d1x = s1.BX - s1.AX, d1y = s1.BY - s1.AY;
-            double d2x = s2.BX - s2.AX, d2y = s2.BY - s2.AY;
-            double denom = d1x * d2y - d1y * d2x;
+            double denom = first.DX * second.DY - first.DY * second.DX;
 
-            double lenProd = Math.Sqrt((d1x * d1x + d1y * d1y) * (d2x * d2x + d2y * d2y));
-            if (Math.Abs(denom) < Tol * lenProd) return false;
+            // Bình phương hai vế để bỏ Math.Sqrt nhưng giữ nguyên ngưỡng song song.
+            if (denom * denom < TolSq * first.LengthSquared * second.LengthSquared)
+                return false;
 
-            double ox = s2.AX - s1.AX, oy = s2.AY - s1.AY;
-            t = (ox * d2y - oy * d2x) / denom;
-            s = (ox * d1y - oy * d1x) / denom;
+            double ox = second.Segment.AX - first.Segment.AX;
+            double oy = second.Segment.AY - first.Segment.AY;
+            t = (ox * second.DY - oy * second.DX) / denom;
+            s = (ox * first.DY - oy * first.DX) / denom;
             return t > Tol && t < 1 - Tol && s > Tol && s < 1 - Tol;
         }
 
         /// <summary>Kiểm tra điểm (px,py) có nằm trên phần nội bộ của segment không → thêm split.</summary>
-        private static void PointOnInterior(double px, double py, Seg2d seg, List<double> splits)
+        private static void PointOnInterior(double px, double py, ref SegmentData data,
+            List<double>[] splits, int segIdx)
         {
-            double dx = seg.BX - seg.AX, dy = seg.BY - seg.AY;
-            double lenSq = dx * dx + dy * dy;
-            if (lenSq < TolSq) return;
+            if (data.LengthSquared < TolSq ||
+                px < data.MinX - Tol || px > data.MaxX + Tol ||
+                py < data.MinY - Tol || py > data.MaxY + Tol)
+                return;
 
-            double t = ((px - seg.AX) * dx + (py - seg.AY) * dy) / lenSq;
+            double ox = px - data.Segment.AX;
+            double oy = py - data.Segment.AY;
+            double t = (ox * data.DX + oy * data.DY) / data.LengthSquared;
             if (t <= Tol || t >= 1.0 - Tol) return;
 
-            double cross = (px - seg.AX) * dy - (py - seg.AY) * dx;
-            if (cross * cross > TolSq * lenSq) return;
+            double cross = ox * data.DY - oy * data.DX;
+            if (cross * cross > TolSq * data.LengthSquared) return;
 
-            splits.Add(t);
+            GetOrCreateSplitList(splits, segIdx).Add(t);
         }
 
         /// <summary>Chặt segment thành nhiều sub-segment tại các giá trị t đã sắp xếp.</summary>
-        private static void SplitSegment(Seg2d seg, List<double> ts, List<Seg2d> output)
+        private static void SplitSegment(
+            ref SegmentData data, List<double> ts, List<Seg2d> output)
         {
-            var unique = new List<double> { 0.0 };
+            double previous = 0.0;
             foreach (double t in ts)
-                if (t - unique[unique.Count - 1] > Tol) unique.Add(t);
-            unique.Add(1.0);
-
-            double dx = seg.BX - seg.AX, dy = seg.BY - seg.AY;
-            for (int k = 0; k < unique.Count - 1; k++)
             {
-                double t0 = unique[k], t1 = unique[k + 1];
-                if (t1 - t0 < Tol) continue;
-                output.Add(new Seg2d(
-                    seg.AX + t0 * dx, seg.AY + t0 * dy,
-                    seg.AX + t1 * dx, seg.AY + t1 * dy));
+                if (t - previous <= Tol) continue;
+                AddSubSegment(ref data, previous, t, output);
+                previous = t;
             }
+
+            if (1.0 - previous >= Tol)
+                AddSubSegment(ref data, previous, 1.0, output);
+        }
+
+        private static void AddSubSegment(
+            ref SegmentData data, double t0, double t1, List<Seg2d> output)
+        {
+            output.Add(new Seg2d(
+                data.Segment.AX + t0 * data.DX,
+                data.Segment.AY + t0 * data.DY,
+                data.Segment.AX + t1 * data.DX,
+                data.Segment.AY + t1 * data.DY));
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -371,7 +541,8 @@ namespace HatchWipeout.Logic
         /// <summary>
         /// Finds all outer boundaries from a list of fragmented segments.
         /// Each connected component produces one closed CCW boundary loop.
-        /// Pipeline: Snap vertex → Dedup edges → Prune dangling (degree-1) → Sort adjacency by angle → Walk outer face (k+1 rule).
+        /// Pipeline: Snap vertex → Dedup edges → Prune dangling (degree-1) → Sort adjacency by angle
+        /// → Build O(1) adjLookup → Walk outer face (k+1 rule).
         /// </summary>
         /// <param name="segments">Fragmented segments from <see cref="FragmentAtIntersections"/>.</param>
         /// <returns>List of closed boundary loops (each loop is a CCW list of Point2d).</returns>
@@ -380,39 +551,44 @@ namespace HatchWipeout.Logic
             if (segments.Count == 0) return new List<List<Point2d>>();
 
             // Bước 1: Snap vertex — gộp các điểm gần nhau
-            var vm = new VertexMap(Tol);
-            var edges = new List<int[]>();
+            int expectedVertices = segments.Count <= int.MaxValue / 2
+                ? segments.Count * 2
+                : segments.Count;
+            var vm = new VertexMap(Tol, expectedVertices);
+            var edgeSet = new HashSet<long>();
+            var uniqueEdges = new List<Edge>(segments.Count);
             foreach (var seg in segments)
             {
                 if (seg.LengthSquared < TolSq) continue;
                 int vi = vm.GetOrAdd(seg.AX, seg.AY);
                 int vj = vm.GetOrAdd(seg.BX, seg.BY);
-                if (vi != vj) edges.Add(new[] { vi, vj });
+                if (vi == vj) continue;
+
+                int a = Math.Min(vi, vj), b = Math.Max(vi, vj);
+                if (edgeSet.Add(((long)a << 32) | (uint)b))
+                    uniqueEdges.Add(new Edge(vi, vj));
             }
 
             int vc = vm.Count;
-            if (vc < 3 || edges.Count < 3) return new List<List<Point2d>>();
+            if (vc < 3 || uniqueEdges.Count < 3) return new List<List<Point2d>>();
 
-            // Bước 2: Dedup edges
-            var edgeSet = new HashSet<long>();
-            var uniqueEdges = new List<int[]>();
-            foreach (var e in edges)
+            // Bước 2: Build adjacency với capacity chính xác để tránh List resize.
+            var degrees = new int[vc];
+            foreach (var edge in uniqueEdges)
             {
-                int a = Math.Min(e[0], e[1]), b = Math.Max(e[0], e[1]);
-                if (edgeSet.Add(((long)a << 32) | (uint)b))
-                    uniqueEdges.Add(e);
+                degrees[edge.A]++;
+                degrees[edge.B]++;
             }
 
-            // Bước 3: Build adjacency
             var adj = new List<int>[vc];
-            for (int i = 0; i < vc; i++) adj[i] = new List<int>();
-            foreach (var e in uniqueEdges)
+            for (int i = 0; i < vc; i++) adj[i] = new List<int>(degrees[i]);
+            foreach (var edge in uniqueEdges)
             {
-                adj[e[0]].Add(e[1]);
-                adj[e[1]].Add(e[0]);
+                adj[edge.A].Add(edge.B);
+                adj[edge.B].Add(edge.A);
             }
 
-            // Bước 4: Prune dangling edges (degree=1) lặp đi lặp lại
+            // Bước 3: Prune dangling edges (degree=1) lặp đi lặp lại
             var pruneQueue = new Queue<int>();
             for (int v = 0; v < vc; v++)
                 if (adj[v].Count == 1) pruneQueue.Enqueue(v);
@@ -426,7 +602,7 @@ namespace HatchWipeout.Logic
                 if (adj[nb].Count == 1) pruneQueue.Enqueue(nb);
             }
 
-            // Bước 5: Sort adjacency by angle (cần cho boundary walking)
+            // Bước 4: Sort adjacency by angle (cần cho boundary walking)
             double[] pts = vm.GetAllPoints(); // flat array: [x0,y0, x1,y1, ...]
             for (int v = 0; v < vc; v++)
             {
@@ -440,50 +616,66 @@ namespace HatchWipeout.Logic
                 });
             }
 
-            // Bước 6: Tìm connected components (chỉ giữ vertex có degree >= 2)
+            // Bước 5: Build O(1) lookup cho WalkOuterFace — tránh O(degree) IndexOf.
+            int directedEdgeCount = 0;
+            for (int v = 0; v < vc; v++) directedEdgeCount += adj[v].Count;
+            var adjLookup = new Dictionary<long, int>(directedEdgeCount);
+            for (int v = 0; v < vc; v++)
+                for (int k = 0; k < adj[v].Count; k++)
+                    adjLookup[((long)v << 32) | (uint)adj[v][k]] = k;
+
+            // Bước 6: Duyệt từng component, đồng thời tìm đỉnh trái nhất và walk.
+            // Không lưu List<List<int>> trung gian và không quét toàn graph cho mỗi loop.
             var visited = new bool[vc];
-            var components = new List<List<int>>();
+            var stack = new Stack<int>();
+            var boundaries = new List<List<Point2d>>();
+            int maxWalkSteps = directedEdgeCount > int.MaxValue / 2
+                ? int.MaxValue
+                : Math.Max(directedEdgeCount * 2, 200);
+
             for (int v = 0; v < vc; v++)
             {
                 if (visited[v] || adj[v].Count < 2) continue;
-                var comp = new List<int>();
-                var stk = new Stack<int>();
-                stk.Push(v); visited[v] = true;
-                while (stk.Count > 0)
-                {
-                    int u = stk.Pop();
-                    if (adj[u].Count >= 2) comp.Add(u);
-                    foreach (int w in adj[u])
-                        if (!visited[w]) { visited[w] = true; stk.Push(w); }
-                }
-                if (comp.Count >= 3) components.Add(comp);
-            }
 
-            // Bước 7: Walk outer boundary cho từng component
-            var boundaries = new List<List<Point2d>>();
-            foreach (var comp in components)
-            {
-                // Tìm đỉnh trái nhất (min X, rồi min Y) — chắc chắn nằm trên biên ngoài
-                int sv = comp[0];
-                double sx = pts[sv * 2], sy = pts[sv * 2 + 1];
-                foreach (int v in comp)
+                int componentSize = 0;
+                int startVertex = v;
+                double startX = pts[v * 2], startY = pts[v * 2 + 1];
+                stack.Clear();
+                stack.Push(v);
+                visited[v] = true;
+
+                while (stack.Count > 0)
                 {
-                    double vx = pts[v * 2], vy = pts[v * 2 + 1];
-                    if (vx < sx - Tol || (Math.Abs(vx - sx) < Tol && vy < sy - Tol))
-                    { sv = v; sx = vx; sy = vy; }
+                    int u = stack.Pop();
+                    if (adj[u].Count < 2) continue;
+                    componentSize++;
+
+                    double ux = pts[u * 2], uy = pts[u * 2 + 1];
+                    if (ux < startX - Tol ||
+                        (Math.Abs(ux - startX) < Tol && uy < startY - Tol))
+                    {
+                        startVertex = u;
+                        startX = ux;
+                        startY = uy;
+                    }
+
+                    foreach (int w in adj[u])
+                        if (!visited[w]) { visited[w] = true; stack.Push(w); }
                 }
-                if (adj[sv].Count < 2) continue;
+                if (componentSize < 3 || adj[startVertex].Count < 2) continue;
 
                 // Cạnh khởi đầu: góc nhỏ nhất (hướng xuống-phải nhất) từ đỉnh trái nhất
-                int firstNext = adj[sv][0];
+                int firstNext = adj[startVertex][0];
 
-                var loop = WalkOuterFace(sv, firstNext, adj, pts);
+                var loop = WalkOuterFace(
+                    startVertex, firstNext, adj, adjLookup, maxWalkSteps);
                 if (loop == null || loop.Count < 3) continue;
 
                 // Chuyển sang Point2d
                 var boundary = new List<Point2d>(loop.Count);
-                foreach (int v in loop)
-                    boundary.Add(new Point2d(pts[v * 2], pts[v * 2 + 1]));
+                foreach (int loopVertex in loop)
+                    boundary.Add(new Point2d(
+                        pts[loopVertex * 2], pts[loopVertex * 2 + 1]));
 
                 // Đảm bảo CCW (signed area > 0)
                 double area = SignedArea(boundary);
@@ -500,17 +692,15 @@ namespace HatchWipeout.Logic
         /// Truy vết mặt ngoài (outer face) từ đỉnh bắt đầu.
         /// Sử dụng quy tắc (k+1): tại mỗi đỉnh, chọn cạnh kế tiếp theo chiều ngược kim đồng hồ
         /// trong danh sách adjacency đã sort theo góc → luôn đi theo mặt PHẢI (outer face).
+        /// Tối ưu: dùng adjLookup O(1) thay vì IndexOf O(degree).
         /// </summary>
         private static List<int> WalkOuterFace(int startV, int firstNext,
-                                                List<int>[] adj, double[] pts)
+                                                List<int>[] adj,
+                                                Dictionary<long, int> adjLookup,
+                                                int maxSteps)
         {
             var path = new List<int> { startV };
             int prev = startV, curr = firstNext;
-
-            // Giới hạn an toàn: tổng số cạnh * 2
-            int totalEdges = 0;
-            for (int i = 0; i < adj.Length; i++) totalEdges += adj[i].Count;
-            int maxSteps = Math.Max(totalEdges * 2, 200);
 
             for (int step = 0; step < maxSteps; step++)
             {
@@ -526,8 +716,10 @@ namespace HatchWipeout.Logic
                 var nb = adj[curr];
                 if (nb.Count < 2) return null; // Dead-end (không nên xảy ra sau pruning)
 
-                int k = nb.IndexOf(prev);
-                if (k < 0) return null; // Lỗi đồ thị
+                // O(1) lookup thay vì O(degree) IndexOf
+                long lookupKey = ((long)curr << 32) | (uint)prev;
+                int k;
+                if (!adjLookup.TryGetValue(lookupKey, out k)) return null; // Lỗi đồ thị
 
                 // Quy tắc (k+1): cạnh kế tiếp trong sorted list = mặt phải = outer face
                 int next = nb[(k + 1) % nb.Count];
@@ -555,48 +747,98 @@ namespace HatchWipeout.Logic
         // ════════════════════════════════════════════════════════════════
 
         /// <summary>
+        /// Khóa ô lưới dùng tọa độ 64-bit. VertexMap trước đây dùng int nên bị
+        /// overflow từ khoảng ±6.400 drawing units khi tolerance = 1e-6.
+        /// </summary>
+        private struct GridCell : IEquatable<GridCell>
+        {
+            public readonly long X;
+            public readonly long Y;
+
+            public GridCell(long x, long y)
+            {
+                X = x;
+                Y = y;
+            }
+
+            public bool Equals(GridCell other) => X == other.X && Y == other.Y;
+            public override bool Equals(object obj) => obj is GridCell other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int hx = (int)(X ^ (X >> 32));
+                    int hy = (int)(Y ^ (Y >> 32));
+                    return (hx * 397) ^ hy;
+                }
+            }
+        }
+
+        private static long ToCellIndex(double value, double cellSize)
+        {
+            double scaled = Math.Floor(value / cellSize);
+            if (double.IsNaN(scaled)) return 0;
+            if (scaled <= long.MinValue) return long.MinValue;
+            if (scaled >= long.MaxValue) return long.MaxValue;
+            return (long)scaled;
+        }
+
+        private static long OffsetCellIndex(long value, int delta)
+        {
+            if (delta < 0 && value == long.MinValue) return long.MinValue;
+            if (delta > 0 && value == long.MaxValue) return long.MaxValue;
+            return value + delta;
+        }
+
+        /// <summary>
         /// Bản đồ vertex: gộp các điểm gần nhau (trong tolerance) thành cùng một index.
         /// Sử dụng spatial hash grid cho tra cứu O(1) trung bình.
         /// </summary>
         private class VertexMap
         {
             private readonly double tolSq, cell;
-            private readonly Dictionary<long, List<int>> grid;
+            private readonly Dictionary<GridCell, List<int>> grid;
             private readonly List<double> coords; // flat: [x0,y0, x1,y1, ...]
 
-            public VertexMap(double tolerance)
+            public VertexMap(double tolerance, int expectedVertices)
             {
                 tolSq = tolerance * tolerance;
                 cell = tolerance * 3;
-                grid = new Dictionary<long, List<int>>();
-                coords = new List<double>();
+                int capacity = Math.Max(expectedVertices, 0);
+                grid = new Dictionary<GridCell, List<int>>(capacity);
+                int coordinateCapacity = capacity <= int.MaxValue / 2
+                    ? capacity * 2
+                    : capacity;
+                coords = new List<double>(coordinateCapacity);
             }
 
             public int Count => coords.Count / 2;
 
             public int GetOrAdd(double x, double y)
             {
-                int cx = (int)Math.Floor(x / cell);
-                int cy = (int)Math.Floor(y / cell);
+                long cx = ToCellIndex(x, cell);
+                long cy = ToCellIndex(y, cell);
 
                 // Kiểm tra 9 ô lân cận
                 for (int dx = -1; dx <= 1; dx++)
                     for (int dy = -1; dy <= 1; dy++)
                     {
-                        long key = CellKey(cx + dx, cy + dy);
+                        var key = new GridCell(
+                            OffsetCellIndex(cx, dx), OffsetCellIndex(cy, dy));
                         if (grid.TryGetValue(key, out var list))
                             foreach (int idx in list)
                             {
                                 double ex = coords[idx * 2] - x;
                                 double ey = coords[idx * 2 + 1] - y;
-                                if (ex * ex + ey * ey < tolSq) return idx;
+                                if (ex * ex + ey * ey <= tolSq) return idx;
                             }
                     }
 
                 // Thêm vertex mới
                 int ni = coords.Count / 2;
                 coords.Add(x); coords.Add(y);
-                long ck = CellKey(cx, cy);
+                var ck = new GridCell(cx, cy);
                 if (!grid.TryGetValue(ck, out var cl)) { cl = new List<int>(); grid[ck] = cl; }
                 cl.Add(ni);
                 return ni;
@@ -604,78 +846,165 @@ namespace HatchWipeout.Logic
 
             /// <summary>Trả về mảng phẳng [x0,y0, x1,y1, ...]. Truy cập: pts[i*2]=X, pts[i*2+1]=Y.</summary>
             public double[] GetAllPoints() => coords.ToArray();
-
-            private static long CellKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
         }
 
         /// <summary>
-        /// Spatial Grid tăng tốc tìm giao điểm — giảm từ O(n²) xuống gần O(n√n).
-        /// Chia không gian thành lưới ô vuông, chỉ kiểm tra các cặp segment trong cùng ô.
+        /// Spatial Grid tăng tốc tìm giao điểm trong trường hợp thông thường.
+        /// Segment phủ quá nhiều ô dùng fallback pair checks để tránh bùng nổ bộ nhớ.
+        /// Tối ưu: reusable HashSet + List tránh allocate mỗi lần gọi GetCandidates.
         /// </summary>
         private class SpatialGrid
         {
-            private readonly Dictionary<long, List<int>> cells;
-            private readonly double cellSize, ox, oy;
-            private readonly List<Seg2d> segs;
+            private const long MaxCellsPerSegment = 4096;
 
-            public SpatialGrid(List<Seg2d> segments)
+            private readonly Dictionary<GridCell, List<int>> cells;
+            private readonly double cellSize, ox, oy;
+            private readonly SegmentData[] segments;
+            private readonly bool[] largeSegmentFlags;
+            private readonly List<int> largeSegments = new List<int>();
+
+            // Generation marks thay HashSet<int>: O(1), không hashing/allocate mỗi lần gọi.
+            private readonly int[] candidateMarks;
+            private int currentCandidateMark;
+            private readonly List<int> _reusableCandidates = new List<int>();
+
+            public SpatialGrid(SegmentData[] segmentData)
             {
-                segs = segments;
-                cells = new Dictionary<long, List<int>>();
+                segments = segmentData;
+                cells = new Dictionary<GridCell, List<int>>();
+                largeSegmentFlags = new bool[segments.Length];
+                candidateMarks = new int[segments.Length];
 
                 double minX = double.MaxValue, minY = double.MaxValue;
                 double maxX = double.MinValue, maxY = double.MinValue;
-                foreach (var s in segments)
+                foreach (var data in segments)
                 {
-                    double sxMin = Math.Min(s.AX, s.BX), syMin = Math.Min(s.AY, s.BY);
-                    double sxMax = Math.Max(s.AX, s.BX), syMax = Math.Max(s.AY, s.BY);
-                    if (sxMin < minX) minX = sxMin; if (syMin < minY) minY = syMin;
-                    if (sxMax > maxX) maxX = sxMax; if (syMax > maxY) maxY = syMax;
+                    if (data.MinX < minX) minX = data.MinX;
+                    if (data.MinY < minY) minY = data.MinY;
+                    if (data.MaxX > maxX) maxX = data.MaxX;
+                    if (data.MaxY > maxY) maxY = data.MaxY;
                 }
 
                 ox = minX; oy = minY;
-                double area = Math.Max((maxX - minX) * (maxY - minY), 1e-10);
-                cellSize = Math.Max(Math.Sqrt(area / Math.Max(segments.Count, 1)), Tol * 100);
+                double width = Math.Max(maxX - minX, 0);
+                double height = Math.Max(maxY - minY, 0);
+                double dominantSpan = Math.Max(width, height);
+                double targetCellsPerAxis = Math.Sqrt(Math.Max(segments.Length, 1));
 
-                for (int i = 0; i < segments.Count; i++) Insert(i, segments[i]);
+                // Dựa vào trục dài nhất thay vì diện tích để bbox phẳng/đồng tuyến
+                // không làm cellSize tụt xuống 1e-4 và sinh hàng triệu ô.
+                double sizeFromExtent = dominantSpan / Math.Max(targetCellsPerAxis, 1.0);
+                cellSize = Math.Max(sizeFromExtent, Tol * 100);
+
+                for (int i = 0; i < segments.Length; i++) Insert(i, ref segments[i]);
             }
 
-            private void Insert(int idx, Seg2d s)
+            private void Insert(int idx, ref SegmentData data)
             {
-                int x0 = CellIdx(Math.Min(s.AX, s.BX) - ox);
-                int y0 = CellIdx(Math.Min(s.AY, s.BY) - oy);
-                int x1 = CellIdx(Math.Max(s.AX, s.BX) - ox);
-                int y1 = CellIdx(Math.Max(s.AY, s.BY) - oy);
-                for (int cx = x0; cx <= x1; cx++)
-                    for (int cy = y0; cy <= y1; cy++)
+                long x0 = CellIdx(data.MinX - ox);
+                long y0 = CellIdx(data.MinY - oy);
+                long x1 = CellIdx(data.MaxX - ox);
+                long y1 = CellIdx(data.MaxY - oy);
+
+                if (ExceedsCellLimit(x0, y0, x1, y1))
+                {
+                    largeSegmentFlags[idx] = true;
+                    largeSegments.Add(idx);
+                    return;
+                }
+
+                for (long cx = x0; ; cx++)
+                {
+                    for (long cy = y0; ; cy++)
                     {
-                        long k = CellKey(cx, cy);
+                        var k = new GridCell(cx, cy);
                         if (!cells.TryGetValue(k, out var l)) { l = new List<int>(); cells[k] = l; }
                         l.Add(idx);
+                        if (cy == y1) break;
                     }
+                    if (cx == x1) break;
+                }
             }
 
-            private int CellIdx(double v) => (int)Math.Floor(v / cellSize);
+            private long CellIdx(double v) => ToCellIndex(v, cellSize);
 
-            public IEnumerable<int> GetCandidates(int idx)
+            private static bool ExceedsCellLimit(
+                long x0, long y0, long x1, long y1)
             {
-                var s = segs[idx];
-                int x0 = CellIdx(Math.Min(s.AX, s.BX) - ox);
-                int y0 = CellIdx(Math.Min(s.AY, s.BY) - oy);
-                int x1 = CellIdx(Math.Max(s.AX, s.BX) - ox);
-                int y1 = CellIdx(Math.Max(s.AY, s.BY) - oy);
-                var seen = new HashSet<int>();
-                for (int cx = x0; cx <= x1; cx++)
-                    for (int cy = y0; cy <= y1; cy++)
+                if (x1 < x0 || y1 < y0) return true;
+
+                double spanX = (double)x1 - x0 + 1.0;
+                double spanY = (double)y1 - y0 + 1.0;
+                if (spanX <= 0 || spanY <= 0 ||
+                    spanX > MaxCellsPerSegment || spanY > MaxCellsPerSegment)
+                    return true;
+
+                return spanX * spanY > MaxCellsPerSegment;
+            }
+
+            /// <summary>
+            /// Trả về danh sách candidate (reusable) — caller PHẢI consume trước khi gọi lại.
+            /// </summary>
+            public List<int> GetCandidates(int idx)
+            {
+                _reusableCandidates.Clear();
+                BeginCandidateGeneration();
+
+                if (largeSegmentFlags[idx])
+                {
+                    for (int j = 0; j < segments.Length; j++)
+                        if (j != idx)
+                            _reusableCandidates.Add(j);
+                    return _reusableCandidates;
+                }
+
+                SegmentData data = segments[idx];
+                long x0 = CellIdx(data.MinX - ox);
+                long y0 = CellIdx(data.MinY - oy);
+                long x1 = CellIdx(data.MaxX - ox);
+                long y1 = CellIdx(data.MaxY - oy);
+                for (long cx = x0; ; cx++)
+                {
+                    for (long cy = y0; ; cy++)
                     {
-                        long k = CellKey(cx, cy);
+                        var k = new GridCell(cx, cy);
                         if (cells.TryGetValue(k, out var l))
                             foreach (int j in l)
-                                if (j != idx && seen.Add(j)) yield return j;
+                                if (j != idx && MarkCandidate(j))
+                                    _reusableCandidates.Add(j);
+                        if (cy == y1) break;
                     }
+                    if (cx == x1) break;
+                }
+
+                // Segment có bbox quá lớn không được insert vào grid; luôn thêm chúng
+                // vào candidate để không bỏ sót giao điểm.
+                foreach (int j in largeSegments)
+                    if (j != idx && MarkCandidate(j))
+                        _reusableCandidates.Add(j);
+
+                return _reusableCandidates;
             }
 
-            private static long CellKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
+            private void BeginCandidateGeneration()
+            {
+                if (currentCandidateMark == int.MaxValue)
+                {
+                    Array.Clear(candidateMarks, 0, candidateMarks.Length);
+                    currentCandidateMark = 1;
+                }
+                else
+                {
+                    currentCandidateMark++;
+                }
+            }
+
+            private bool MarkCandidate(int idx)
+            {
+                if (candidateMarks[idx] == currentCandidateMark) return false;
+                candidateMarks[idx] = currentCandidateMark;
+                return true;
+            }
         }
     }
 }

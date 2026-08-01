@@ -31,9 +31,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "HatchWipeout\HatchWipeout.bundle\PackageContents.xml"; DestDir: "{app}"; Flags: ignoreversion
-Source: "HatchWipeout\bin\Debug\HatchWipeout.dll"; DestDir: "{app}\Contents"; Flags: ignoreversion
+Source: "HatchWipeout\bin\Release\HatchWipeout.dll"; DestDir: "{app}\Contents"; Flags: ignoreversion
 ; Uncomment the line below if you want to include debug symbols
-; Source: "HatchWipeout\bin\Debug\HatchWipeout.pdb"; DestDir: "{app}\Contents"; Flags: ignoreversion
+; Source: "HatchWipeout\bin\Release\HatchWipeout.pdb"; DestDir: "{app}\Contents"; Flags: ignoreversion
 
 [Dirs]
 Name: "{app}\Contents"

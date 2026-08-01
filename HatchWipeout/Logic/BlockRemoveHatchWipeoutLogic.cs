@@ -1,5 +1,5 @@
 using Autodesk.AutoCAD.DatabaseServices;
-using System;
+using Autodesk.AutoCAD.ApplicationServices;
 using System.Collections.Generic;
 
 namespace HatchWipeout.Logic
@@ -8,6 +8,7 @@ namespace HatchWipeout.Logic
     {
         public static int Execute(Database db, Transaction tr, ObjectId[] selectedBlockRefIds)
         {
+            var ed = Application.DocumentManager.MdiActiveDocument?.Editor;
             var uniqueBlockRecordIds = new HashSet<ObjectId>();
 
             foreach (ObjectId blockRefId in selectedBlockRefIds)
@@ -15,7 +16,14 @@ namespace HatchWipeout.Logic
                 var blockRef = tr.GetObject(blockRefId, OpenMode.ForRead) as BlockReference;
                 if (blockRef == null) continue;
 
-                ObjectId blockRecordId = GetEffectiveBlockTableRecordId(blockRef);
+                ObjectId blockRecordId;
+                string skipReason;
+                if (!BlockGeometryHelper.TryGetEditableBlockTableRecordId(
+                    blockRef, tr, out blockRecordId, out skipReason))
+                {
+                    ed?.WriteMessage($"\n  - Bỏ qua block: {skipReason}.");
+                    continue;
+                }
                 uniqueBlockRecordIds.Add(blockRecordId);
             }
 
@@ -35,7 +43,8 @@ namespace HatchWipeout.Logic
 
         /// <summary>
         /// Xử lý chính cho một BlockTableRecord:
-        /// Tìm tất cả Hatch và Wipeout và xóa chúng.
+        /// Xóa toàn bộ Hatch và Wipeout trong block, bao gồm cả đối tượng
+        /// do plugin tạo và đối tượng có sẵn của người dùng.
         /// </summary>
         private static bool ProcessBlockRecord(BlockTableRecord blockRecord, Transaction tr)
         {
@@ -44,7 +53,7 @@ namespace HatchWipeout.Logic
             foreach (ObjectId entId in blockRecord)
             {
                 var ent = tr.GetObject(entId, OpenMode.ForRead) as Entity;
-                if (ent != null && (ent is Hatch || ent is Wipeout))
+                if (ent is Hatch || ent is Wipeout)
                 {
                     idsToErase.Add(entId);
                 }
@@ -62,13 +71,6 @@ namespace HatchWipeout.Logic
             }
 
             return true;
-        }
-
-        private static ObjectId GetEffectiveBlockTableRecordId(BlockReference blockRef)
-        {
-            if (blockRef.IsDynamicBlock)
-                return blockRef.DynamicBlockTableRecord;
-            return blockRef.BlockTableRecord;
         }
     }
 }

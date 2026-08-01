@@ -9,4 +9,6 @@
 # Tooling
 .gemini/
 .agents/
-/C:/Users/TamHoang/.gemini/antigravity-ide/
+
+# Local AutoCAD exports can contain project names, user names and absolute paths
+HatchWipeout/Example/*.txt

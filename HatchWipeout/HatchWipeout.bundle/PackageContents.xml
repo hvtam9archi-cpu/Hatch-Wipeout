@@ -4,10 +4,8 @@
   AppVersion="1.0.0"
   ProductCode="{B2C3D4E5-F6A7-8901-BCDE-FA2345678901}"
   Name="HatchWipeout"
-  Description="Plugin tạo Hatch Solid theo Convex Hull của Block"
+  Description="Plugin tạo Hatch Solid và Wipeout theo đường biên của Block"
   Author="TamHoang"
-  Icon="./Contents/HatchWipeout.dll"
-  HelpFile=""
   AutodeskProduct="AutoCAD"
   FriendlyVersion="1.0.0">
 
@@ -15,13 +13,15 @@
 
   <RuntimeRequirements
     OS="Win64"
-    Platform="AutoCAD" />
+    Platform="AutoCAD"
+    SeriesMin="R24.3"
+    SeriesMax="R24.3" />
 
   <Components>
     <ComponentEntry
       AppName="HatchWipeout"
       ModuleName="./Contents/HatchWipeout.dll"
-      AppDescription="Plugin tạo Hatch Solid theo Convex Hull của Block"
+      AppDescription="Plugin tạo Hatch Solid và Wipeout theo đường biên của Block"
       LoadOnAutoCADStartup="True"
       LoadOnCommandInvocation="True">
     </ComponentEntry>
