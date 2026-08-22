@@ -1,8 +1,6 @@
 using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
-using Autodesk.AutoCAD.ApplicationServices;
-using Autodesk.AutoCAD.Runtime;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -13,62 +11,25 @@ namespace HatchWipeout.Logic
     {
         public static int Execute(Database db, Transaction tr, ObjectId[] selectedBlockRefIds)
         {
-            var ed = Application.DocumentManager.MdiActiveDocument?.Editor;
+            return BlockGeometryHelper.ExecuteForUniqueBlocks(
+                db, tr, selectedBlockRefIds,
+                count => $"Đang tạo Hatch cho {count} block definition...",
+                SkipIfAlreadyHasHatch,
+                ProcessBlockRecord);
+        }
 
-            var uniqueBlockRecordIds = new HashSet<ObjectId>();
-            foreach (ObjectId blockRefId in selectedBlockRefIds)
+        /// <summary>Caching: bỏ qua nếu block đã có Hatch trên layer TH_Hatch.</summary>
+        private static bool SkipIfAlreadyHasHatch(BlockTableRecord blockRecord, Transaction tr)
+        {
+            if (!BlockGeometryHelper.HasExistingResult<Hatch>(
+                blockRecord, tr, PluginConstants.HatchLayerName))
             {
-                var blockRef = tr.GetObject(blockRefId, OpenMode.ForRead) as BlockReference;
-                if (blockRef == null) continue;
-
-                ObjectId blockRecordId;
-                string skipReason;
-                if (!BlockGeometryHelper.TryGetEditableBlockTableRecordId(
-                    blockRef, tr, out blockRecordId, out skipReason))
-                {
-                    ed?.WriteMessage($"\n  - Bỏ qua block: {skipReason}.");
-                    continue;
-                }
-                uniqueBlockRecordIds.Add(blockRecordId);
+                return false;
             }
 
-            int processedCount = 0;
-
-            using (var progress = new ProgressMeter())
-            {
-                progress.Start($"Đang tạo Hatch cho {uniqueBlockRecordIds.Count} block definition...");
-                progress.SetLimit(uniqueBlockRecordIds.Count);
-
-                foreach (ObjectId blockRecordId in uniqueBlockRecordIds)
-                {
-                    // Kiểm tra cancellation
-                    if (BlockGeometryHelper.IsUserBreak())
-                    {
-                        ed?.WriteMessage("\n  - Đã hủy bởi người dùng.");
-                        break;
-                    }
-
-                    progress.MeterProgress();
-
-                    var blockRecord = tr.GetObject(blockRecordId, OpenMode.ForWrite) as BlockTableRecord;
-                    if (blockRecord == null) continue;
-
-                    // Caching: bỏ qua nếu block đã có Hatch trên layer TH_Hatch
-                    if (BlockGeometryHelper.HasExistingResult<Hatch>(
-                        blockRecord, tr, "TH_Hatch"))
-                    {
-                        ed?.WriteMessage($"\n  - Block '{blockRecord.Name}' đã có Hatch, bỏ qua.");
-                        continue;
-                    }
-
-                    bool success = ProcessBlockRecord(blockRecord, tr, db);
-                    if (success) processedCount++;
-                }
-
-                progress.Stop();
-            }
-
-            return processedCount;
+            BlockGeometryHelper.GetActiveEditor()?.WriteMessage(
+                $"\n  - Block '{blockRecord.Name}' đã có Hatch, bỏ qua.");
+            return true;
         }
 
         /// <summary>
@@ -77,95 +38,49 @@ namespace HatchWipeout.Logic
         /// </summary>
         private static bool ProcessBlockRecord(BlockTableRecord blockRecord, Transaction tr, Database db)
         {
-            var ed = Application.DocumentManager.MdiActiveDocument.Editor;
-            ed.WriteMessage($"\n[TH] Xử lý block: {blockRecord.Name}");
+            var ed = BlockGeometryHelper.GetActiveEditor();
+            ed?.WriteMessage($"\n[TH] Xử lý block: {blockRecord.Name}");
 
-            var sw = Stopwatch.StartNew();
-
-            // Bước 1: Thu thập tất cả Curve (bao gồm nested block, đã flatten về XY)
-            var allCurves = new List<Curve>();
-            BlockGeometryHelper.CollectCurvesFromBlock(blockRecord, tr, Matrix3d.Identity, allCurves);
-
-            if (allCurves.Count == 0)
-            {
-                ed.WriteMessage($"\n  - Không tìm thấy đối tượng hợp lệ trong block.");
-                return false;
-            }
-            ed.WriteMessage($"\n  - Thu thập được {allCurves.Count} đối tượng dạng đường ({sw.ElapsedMilliseconds}ms).");
-
-            bool result = false;
+            List<BlockGeometryHelper.BoundaryData> filteredBoundaries;
             try
             {
-                // Bước 2: Discretization — chuyển tất cả Curve thành đoạn thẳng (adaptive)
-                sw.Restart();
-                List<Seg2d> segments = BoundaryEngine.DiscretizeCurves(allCurves);
-                ed.WriteMessage($"\n  - Discretize: {segments.Count} đoạn thẳng ({sw.ElapsedMilliseconds}ms).");
-
-                if (segments.Count < 3)
-                {
-                    ed.WriteMessage($"\n  - Không đủ đoạn thẳng để tạo đường bao.");
-                    return false;
-                }
-
-                // Bước 3: Fragmentation — tìm giao điểm và bẻ gãy (Spatial Grid tối ưu)
-                sw.Restart();
-                List<Seg2d> fragmented = BoundaryEngine.FragmentAtIntersections(segments);
-                ed.WriteMessage($"\n  - Fragment: {fragmented.Count} đoạn sau bẻ gãy ({sw.ElapsedMilliseconds}ms).");
-
-                // Bước 4: Boundary Walk — truy vết biên ngoài cùng
-                sw.Restart();
-                List<List<Point2d>> boundaries = BoundaryEngine.FindAllOuterBoundaries(fragmented);
-
-                if (boundaries.Count == 0)
-                {
-                    ed.WriteMessage($"\n  - Không tìm được đường biên ngoài.");
-                    return false;
-                }
-                ed.WriteMessage($"\n  - Tìm được {boundaries.Count} đường biên ngoài ({sw.ElapsedMilliseconds}ms).");
-
-                // Bước 5: Lọc boundary lồng nhau (shared helper — DRY)
-                var filteredBoundaries = BlockGeometryHelper.FilterNestedBoundaries(boundaries);
-
-                int hatchCount = 0;
-                foreach (var data in filteredBoundaries)
-                {
-                    if (data.IsRemoved) continue;
-
-                    try
-                    {
-                        // Tạo Hatch từ Point2d qua Polyline trung gian có vòng đời an toàn.
-                        CreateSolidHatchFromBoundary(blockRecord, tr, db, data.Points);
-                        hatchCount++;
-                    }
-                    catch (System.Exception ex)
-                    {
-                        ed.WriteMessage($"\n  - Lỗi tạo Hatch: {ex.Message}");
-                        Debug.WriteLine($"[TH Tools] CreateHatch error: {ex.Message}");
-                    }
-                }
-
-                if (hatchCount > 0)
-                {
-                    ed.WriteMessage($"\n  - [Thành công] Tạo {hatchCount} Solid Hatch cho block: {blockRecord.Name}.");
-                    result = true;
-                }
-                else
-                {
-                    ed.WriteMessage($"\n  - [Thất bại] Không tạo được Hatch nào.");
-                }
+                filteredBoundaries = BlockGeometryHelper.ExtractFilteredBoundaries(blockRecord, tr, ed);
             }
             catch (System.Exception ex)
             {
-                ed.WriteMessage($"\n  - [Lỗi] {ex.Message}");
-                Debug.WriteLine($"[TH Tools] ProcessBlockRecord error: {ex.Message}");
-            }
-            finally
-            {
-                foreach (var c in allCurves)
-                    if (c != null && !c.IsDisposed) c.Dispose();
+                ed?.WriteMessage($"\n  - [Lỗi] {ex.Message}");
+                Debug.WriteLine($"[TH Tools] ProcessBlockRecord error: {ex}");
+                return false;
             }
 
-            return result;
+            if (filteredBoundaries == null) return false;
+
+            int hatchCount = 0;
+            foreach (var data in filteredBoundaries)
+            {
+                if (data.IsRemoved) continue;
+
+                try
+                {
+                    // Tạo Hatch từ Point2d qua Polyline trung gian có vòng đời an toàn.
+                    CreateSolidHatchFromBoundary(blockRecord, tr, db, data.Points);
+                    hatchCount++;
+                }
+                catch (System.Exception ex)
+                {
+                    ed?.WriteMessage($"\n  - Lỗi tạo Hatch: {ex.Message}");
+                    Debug.WriteLine($"[TH Tools] CreateHatch error: {ex.Message}");
+                }
+            }
+
+            if (hatchCount > 0)
+            {
+                ed?.WriteMessage($"\n  - [Thành công] Tạo {hatchCount} Solid Hatch cho block: {blockRecord.Name}.");
+                return true;
+            }
+
+            ed?.WriteMessage("\n  - [Thất bại] Không tạo được Hatch nào.");
+            return false;
         }
 
         /// <summary>
@@ -183,9 +98,9 @@ namespace HatchWipeout.Logic
             Polyline polyline = null;
             try
             {
-                ObjectId layerId = BlockGeometryHelper.GetOrCreateLayer(db, tr, "TH_Hatch");
+                ObjectId layerId = BlockGeometryHelper.GetOrCreateLayer(db, tr, PluginConstants.HatchLayerName);
                 if (layerId.IsNull)
-                    throw new InvalidOperationException("Không thể tạo hoặc mở layer TH_Hatch.");
+                    throw new InvalidOperationException("Không thể tạo hoặc mở layer " + PluginConstants.HatchLayerName + ".");
 
                 hatch = new Hatch();
                 hatch.SetDatabaseDefaults(db);
@@ -218,34 +133,9 @@ namespace HatchWipeout.Logic
             }
             catch
             {
-                CleanupFailedEntity(polyline);
-                CleanupFailedEntity(hatch);
+                BlockGeometryHelper.CleanupFailedEntity(polyline);
+                BlockGeometryHelper.CleanupFailedEntity(hatch);
                 throw;
-            }
-        }
-
-        /// <summary>
-        /// Nếu quá trình tạo Hatch lỗi sau AppendEntity, xóa object đã đăng ký với
-        /// transaction để transaction ngoài không commit entity rỗng/rác.
-        /// </summary>
-        private static void CleanupFailedEntity(Entity entity)
-        {
-            if (entity == null) return;
-            try
-            {
-                if (!entity.ObjectId.IsNull)
-                {
-                    if (!entity.IsErased)
-                        entity.Erase();
-                }
-                else if (!entity.IsDisposed)
-                {
-                    entity.Dispose();
-                }
-            }
-            catch (System.Exception ex)
-            {
-                Debug.WriteLine($"[TH Tools] Cleanup failed entity error: {ex.Message}");
             }
         }
     }

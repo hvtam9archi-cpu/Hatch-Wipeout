@@ -98,62 +98,38 @@ namespace HatchWipeout.Commands
                 RibbonPanelSource rps = new RibbonPanelSource { Title = PanelTitle, Id = "TH_HATCH_WIPEOUT_PANEL" };
                 RibbonPanel rp = new RibbonPanel { Source = rps };
 
-                // Tạo Button TH
-                RibbonButton btnHatch = new RibbonButton
-                {
-                    Id = "TH_BTN",
-                    Text = "\nBlock Hatch",
-                    ShowText = true,
-                    ShowImage = true,
-                    Size = RibbonItemSize.Large,
-                    Orientation = System.Windows.Controls.Orientation.Vertical,
-                    CommandParameter = "\x03\x03" + "TH ",
-                    CommandHandler = _cmdHandler,
-                    LargeImage = GetTextBitmap(32, "BH"),
-                    Image = GetTextBitmap(16, "BH")
-                };
-
-                // Tạo Button TW
-                RibbonButton btnWipeout = new RibbonButton
-                {
-                    Id = "TW_BTN",
-                    Text = "\nBlock Wipeout",
-                    ShowText = true,
-                    ShowImage = true,
-                    Size = RibbonItemSize.Large,
-                    Orientation = System.Windows.Controls.Orientation.Vertical,
-                    CommandParameter = "\x03\x03" + "TW ",
-                    CommandHandler = _cmdHandler,
-                    LargeImage = GetTextBitmap(32, "BW"),
-                    Image = GetTextBitmap(16, "BW")
-                };
-
-                // Tạo Button XH
-                RibbonButton btnRemove = new RibbonButton
-                {
-                    Id = "XH_BTN",
-                    Text = "\nXóa Hatch/Wipeout",
-                    ShowText = true,
-                    ShowImage = true,
-                    Size = RibbonItemSize.Large,
-                    Orientation = System.Windows.Controls.Orientation.Vertical,
-                    CommandParameter = "\x03\x03" + "XH ",
-                    CommandHandler = _cmdHandler,
-                    LargeImage = GetTextBitmap(32, "XH"),
-                    Image = GetTextBitmap(16, "XH")
-                };
-
-                rps.Items.Add(btnHatch);
+                rps.Items.Add(CreateCommandButton("TH_BTN", "Block Hatch", "TH", "BH"));
                 rps.Items.Add(new RibbonSeparator());
-                rps.Items.Add(btnWipeout);
+                rps.Items.Add(CreateCommandButton("TW_BTN", "Block Wipeout", "TW", "BW"));
                 rps.Items.Add(new RibbonSeparator());
-                rps.Items.Add(btnRemove);
+                rps.Items.Add(CreateCommandButton("XH_BTN", "Xóa Hatch/Wipeout", "XH", "XH"));
                 rtb.Panels.Add(rp);
             }
             catch (System.Exception ex)
             {
                 Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n[HatchWipeout] Error loading ribbon: {ex.Message}\n");
             }
+        }
+
+        /// <summary>
+        /// Tạo RibbonButton lớn cho một lệnh của plugin (id/text/ảnh phải duy nhất).
+        /// CommandParameter dùng prefix \x03\x03 để cancel lệnh đang chạy trước khi gọi lệnh mới.
+        /// </summary>
+        private RibbonButton CreateCommandButton(string id, string text, string commandName, string imageText)
+        {
+            return new RibbonButton
+            {
+                Id = id,
+                Text = "\n" + text,
+                ShowText = true,
+                ShowImage = true,
+                Size = RibbonItemSize.Large,
+                Orientation = System.Windows.Controls.Orientation.Vertical,
+                CommandParameter = "\x03\x03" + commandName + " ",
+                CommandHandler = _cmdHandler,
+                LargeImage = GetTextBitmap(32, imageText),
+                Image = GetTextBitmap(16, imageText)
+            };
         }
 
         // Tạo Icon động dựa trên Text (32x32 hoặc 16x16) với thiết kế đồng bộ của TH Tools

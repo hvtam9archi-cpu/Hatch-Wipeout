@@ -1,5 +1,4 @@
 using Autodesk.AutoCAD.DatabaseServices;
-using Autodesk.AutoCAD.ApplicationServices;
 using System.Collections.Generic;
 
 namespace HatchWipeout.Logic
@@ -8,24 +7,9 @@ namespace HatchWipeout.Logic
     {
         public static int Execute(Database db, Transaction tr, ObjectId[] selectedBlockRefIds)
         {
-            var ed = Application.DocumentManager.MdiActiveDocument?.Editor;
-            var uniqueBlockRecordIds = new HashSet<ObjectId>();
-
-            foreach (ObjectId blockRefId in selectedBlockRefIds)
-            {
-                var blockRef = tr.GetObject(blockRefId, OpenMode.ForRead) as BlockReference;
-                if (blockRef == null) continue;
-
-                ObjectId blockRecordId;
-                string skipReason;
-                if (!BlockGeometryHelper.TryGetEditableBlockTableRecordId(
-                    blockRef, tr, out blockRecordId, out skipReason))
-                {
-                    ed?.WriteMessage($"\n  - Bỏ qua block: {skipReason}.");
-                    continue;
-                }
-                uniqueBlockRecordIds.Add(blockRecordId);
-            }
+            var ed = BlockGeometryHelper.GetActiveEditor();
+            var uniqueBlockRecordIds =
+                BlockGeometryHelper.CollectUniqueEditableBlockRecordIds(selectedBlockRefIds, tr, ed);
 
             int processedCount = 0;
 
@@ -34,8 +18,7 @@ namespace HatchWipeout.Logic
                 var blockRecord = tr.GetObject(blockRecordId, OpenMode.ForWrite) as BlockTableRecord;
                 if (blockRecord == null) continue;
 
-                bool success = ProcessBlockRecord(blockRecord, tr);
-                if (success) processedCount++;
+                if (ProcessBlockRecord(blockRecord, tr)) processedCount++;
             }
 
             return processedCount;

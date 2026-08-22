@@ -1,4 +1,6 @@
+using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using System;
@@ -431,6 +433,176 @@ namespace HatchWipeout.Logic
             catch
             {
                 return false;
+            }
+        }
+
+        // ════════════════════════════════════════════════════════════════
+        //  SHARED: Command Orchestration (dùng chung cho TH / TW / XH)
+        // ════════════════════════════════════════════════════════════════
+
+        /// <summary>
+        /// Lấy Editor của document đang active (có thể null nếu không có document nào).
+        /// </summary>
+        public static Editor GetActiveEditor()
+        {
+            return Application.DocumentManager.MdiActiveDocument?.Editor;
+        }
+
+        /// <summary>
+        /// Gom danh sách BlockReference được chọn thành tập BlockTableRecord duy nhất
+        /// có thể chỉnh sửa an toàn. Block không hợp lệ bị bỏ qua kèm thông báo lý do.
+        /// Dùng chung cho cả ba logic (DRY).
+        /// </summary>
+        public static HashSet<ObjectId> CollectUniqueEditableBlockRecordIds(
+            ObjectId[] selectedBlockRefIds, Transaction tr, Editor ed)
+        {
+            var uniqueBlockRecordIds = new HashSet<ObjectId>();
+            foreach (ObjectId blockRefId in selectedBlockRefIds)
+            {
+                var blockRef = tr.GetObject(blockRefId, OpenMode.ForRead) as BlockReference;
+                if (blockRef == null) continue;
+
+                if (!TryGetEditableBlockTableRecordId(
+                    blockRef, tr, out ObjectId blockRecordId, out string skipReason))
+                {
+                    ed?.WriteMessage($"\n  - Bỏ qua block: {skipReason}.");
+                    continue;
+                }
+                uniqueBlockRecordIds.Add(blockRecordId);
+            }
+            return uniqueBlockRecordIds;
+        }
+
+        /// <summary>
+        /// Điều phối chung cho các lệnh tạo/xóa Hatch-Wipeout trên tập block definition duy nhất:
+        /// hiển thị ProgressMeter, hỗ trợ hủy bằng Esc, bỏ qua block đã xử lý và đếm số block thành công.
+        /// </summary>
+        /// <param name="progressMessageFactory">Tạo thông báo ProgressMeter từ số block definition.</param>
+        /// <param name="skipIfAlreadyProcessed">Trả về true nếu block đã có kết quả (kèm thông báo).</param>
+        /// <param name="processBlock">Xử lý một BlockTableRecord; trả về true nếu thành công.</param>
+        public static int ExecuteForUniqueBlocks(
+            Database db, Transaction tr, ObjectId[] selectedBlockRefIds,
+            Func<int, string> progressMessageFactory,
+            Func<BlockTableRecord, Transaction, bool> skipIfAlreadyProcessed,
+            Func<BlockTableRecord, Transaction, Database, bool> processBlock)
+        {
+            var ed = GetActiveEditor();
+            var uniqueBlockRecordIds =
+                CollectUniqueEditableBlockRecordIds(selectedBlockRefIds, tr, ed);
+
+            int processedCount = 0;
+
+            using (var progress = new ProgressMeter())
+            {
+                progress.Start(progressMessageFactory(uniqueBlockRecordIds.Count));
+                progress.SetLimit(uniqueBlockRecordIds.Count);
+
+                foreach (ObjectId blockRecordId in uniqueBlockRecordIds)
+                {
+                    // Kiểm tra cancellation
+                    if (IsUserBreak())
+                    {
+                        ed?.WriteMessage("\n  - Đã hủy bởi người dùng.");
+                        break;
+                    }
+
+                    progress.MeterProgress();
+
+                    var blockRecord = tr.GetObject(blockRecordId, OpenMode.ForWrite) as BlockTableRecord;
+                    if (blockRecord == null) continue;
+
+                    if (skipIfAlreadyProcessed(blockRecord, tr)) continue;
+
+                    if (processBlock(blockRecord, tr, db)) processedCount++;
+                }
+
+                progress.Stop();
+            }
+
+            return processedCount;
+        }
+
+        /// <summary>
+        /// Pipeline dùng chung: thu thập Curve → Discretize → Fragment → Boundary Walk
+        /// → lọc boundary lồng nhau. Trả về null nếu không đủ dữ liệu để tạo kết quả
+        /// (thông báo đã được ghi ra Editor). Curve trung gian luôn được dispose.
+        /// </summary>
+        public static List<BoundaryData> ExtractFilteredBoundaries(
+            BlockTableRecord blockRecord, Transaction tr, Editor ed)
+        {
+            var sw = Stopwatch.StartNew();
+
+            // Bước 1: Thu thập tất cả Curve (bao gồm nested block, đã flatten về XY)
+            var allCurves = new List<Curve>();
+            CollectCurvesFromBlock(blockRecord, tr, Matrix3d.Identity, allCurves);
+
+            try
+            {
+                if (allCurves.Count == 0)
+                {
+                    ed?.WriteMessage("\n  - Không tìm thấy đối tượng hợp lệ trong block.");
+                    return null;
+                }
+                ed?.WriteMessage($"\n  - Thu thập được {allCurves.Count} đối tượng dạng đường ({sw.ElapsedMilliseconds}ms).");
+
+                // Bước 2: Discretization — chuyển tất cả Curve thành đoạn thẳng (adaptive)
+                sw.Restart();
+                List<Seg2d> segments = BoundaryEngine.DiscretizeCurves(allCurves);
+                ed?.WriteMessage($"\n  - Discretize: {segments.Count} đoạn thẳng ({sw.ElapsedMilliseconds}ms).");
+
+                if (segments.Count < 3)
+                {
+                    ed?.WriteMessage("\n  - Không đủ đoạn thẳng để tạo đường bao.");
+                    return null;
+                }
+
+                // Bước 3: Fragmentation — tìm giao điểm và bẻ gãy (Spatial Grid tối ưu)
+                sw.Restart();
+                List<Seg2d> fragmented = BoundaryEngine.FragmentAtIntersections(segments);
+                ed?.WriteMessage($"\n  - Fragment: {fragmented.Count} đoạn sau bẻ gãy ({sw.ElapsedMilliseconds}ms).");
+
+                // Bước 4: Boundary Walk — truy vết biên ngoài cùng
+                sw.Restart();
+                List<List<Point2d>> boundaries = BoundaryEngine.FindAllOuterBoundaries(fragmented);
+                if (boundaries.Count == 0)
+                {
+                    ed?.WriteMessage("\n  - Không tìm được đường biên ngoài.");
+                    return null;
+                }
+                ed?.WriteMessage($"\n  - Tìm được {boundaries.Count} đường biên ngoài ({sw.ElapsedMilliseconds}ms).");
+
+                // Bước 5: Lọc boundary lồng nhau
+                return FilterNestedBoundaries(boundaries);
+            }
+            finally
+            {
+                foreach (var c in allCurves)
+                    if (c != null && !c.IsDisposed) c.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Nếu quá trình tạo entity lỗi sau AppendEntity, xóa object đã đăng ký với
+        /// transaction để transaction ngoài không commit entity rỗng/rác.
+        /// </summary>
+        public static void CleanupFailedEntity(Entity entity)
+        {
+            if (entity == null) return;
+            try
+            {
+                if (!entity.ObjectId.IsNull)
+                {
+                    if (!entity.IsErased)
+                        entity.Erase();
+                }
+                else if (!entity.IsDisposed)
+                {
+                    entity.Dispose();
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Debug.WriteLine($"[TH Tools] Cleanup failed entity error: {ex.Message}");
             }
         }
     }

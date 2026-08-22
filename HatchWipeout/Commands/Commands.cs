@@ -5,6 +5,7 @@ using Autodesk.AutoCAD.Runtime;
 using HatchWipeout.Logic;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 [assembly: CommandClass(typeof(HatchWipeout.Commands.Commands))]
 
@@ -12,11 +13,51 @@ namespace HatchWipeout.Commands
 {
     public class Commands
     {
+        /// <summary>Delegate xử lý nghiệp vụ trên tập Block Reference đã chọn.</summary>
+        private delegate int BlockLogicHandler(Database db, Transaction tr, ObjectId[] blockRefIds);
+
         /// <summary>
         /// Lệnh TH: Chọn Block Reference → tạo Hatch Solid (Boundary Extraction) bên trong Block Definition.
         /// </summary>
         [CommandMethod("TH")]
         public void BlockHatchCommand()
+        {
+            RunBlockCommand(
+                "\n>> Chọn các Block Reference để tạo Hatch Solid (Boundary Extraction): ",
+                "\nHoàn tất! Đã tạo Hatch cho {0} block definition.",
+                BlockHatchLogic.Execute);
+        }
+
+        /// <summary>
+        /// Lệnh TW: Chọn Block Reference → tạo Wipeout (Boundary Extraction) bên trong Block Definition.
+        /// </summary>
+        [CommandMethod("TW")]
+        public void BlockWipeoutCommand()
+        {
+            RunBlockCommand(
+                "\n>> Chọn các Block Reference để tạo Wipeout (Boundary Extraction): ",
+                "\nHoàn tất! Đã tạo Wipeout cho {0} block definition.",
+                BlockWipeoutLogic.Execute);
+        }
+
+        /// <summary>
+        /// Lệnh XH: Chọn Block Reference → xóa toàn bộ Hatch/Wipeout trong Block Definition.
+        /// </summary>
+        [CommandMethod("XH")]
+        public void BlockRemoveHatchWipeoutCommand()
+        {
+            RunBlockCommand(
+                "\n>> Chọn các Block Reference để xóa Hatch/Wipeout: ",
+                "\nHoàn tất! Đã xóa Hatch/Wipeout khỏi {0} block definition.",
+                BlockRemoveHatchWipeoutLogic.Execute);
+        }
+
+        /// <summary>
+        /// Luồng chung cho mọi lệnh: chọn INSERT → lock document → mở 1 transaction
+        /// → chạy logic → refresh graphics → commit → regen. Cancel selection không phải lỗi.
+        /// </summary>
+        private static void RunBlockCommand(
+            string prompt, string completionMessageFormat, BlockLogicHandler logic)
         {
             var doc = Application.DocumentManager.MdiActiveDocument;
             if (doc == null) return;
@@ -26,7 +67,7 @@ namespace HatchWipeout.Commands
             try
             {
                 // Chỉ cho phép chọn Block Reference (INSERT)
-                ed.WriteMessage("\n>> Chọn các Block Reference để tạo Hatch Solid (Boundary Extraction): ");
+                ed.WriteMessage(prompt);
                 var filter = new SelectionFilter(new[]
                 {
                     new TypedValue((int)DxfCode.Start, "INSERT")
@@ -41,160 +82,46 @@ namespace HatchWipeout.Commands
 
                 var objectIds = selResult.Value.GetObjectIds();
 
-                using (DocumentLock docLock = doc.LockDocument())
+                using (doc.LockDocument())
+                using (var tr = db.TransactionManager.StartTransaction())
                 {
-                    using (var tr = db.TransactionManager.StartTransaction())
-                    {
-                        int processedCount = BlockHatchLogic.Execute(db, tr, objectIds);
-                        
-                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
-                        var notifiedBtrs = new HashSet<ObjectId>();
-                        foreach (ObjectId blockRefId in objectIds)
-                        {
-                            var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef == null) continue;
-                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
-                            if (notifiedBtrs.Add(btrId))
-                            {
-                                blockRef.RecordGraphicsModified(true);
-                            }
-                        }
+                    int processedCount = logic(db, tr, objectIds);
 
-                        tr.Commit();
-                        
-                        // Force AutoCAD vẽ lại màn hình làm việc (Regen) để lập tức hiển thị Hatch vừa chèn
-                        ed.Regen();
-                        
-                        ed.WriteMessage($"\nHoàn tất! Đã tạo Hatch cho {processedCount} block definition.");
-                    }
+                    // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
+                    NotifyBlockDefinitionsModified(tr, objectIds);
+
+                    tr.Commit();
+
+                    // Force AutoCAD vẽ lại màn hình làm việc để hiển thị kết quả ngay
+                    ed.Regen();
+
+                    ed.WriteMessage(string.Format(completionMessageFormat, processedCount));
                 }
             }
             catch (System.Exception ex)
             {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
-            }
-        }
-        /// <summary>
-        /// Lệnh TW: Chọn Block Reference → tạo Wipeout (Boundary Extraction) bên trong Block Definition.
-        /// </summary>
-        [CommandMethod("TW")]
-        public void BlockWipeoutCommand()
-        {
-            var doc = Application.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
-            var ed = doc.Editor;
-            var db = doc.Database;
-
-            try
-            {
-                ed.WriteMessage("\n>> Chọn các Block Reference để tạo Wipeout (Boundary Extraction): ");
-                var filter = new SelectionFilter(new[]
-                {
-                    new TypedValue((int)DxfCode.Start, "INSERT")
-                });
-
-                var selResult = ed.GetSelection(filter);
-                if (selResult.Status != PromptStatus.OK)
-                {
-                    ed.WriteMessage("\nKhông có đối tượng nào được chọn.");
-                    return;
-                }
-
-                var objectIds = selResult.Value.GetObjectIds();
-
-                using (DocumentLock docLock = doc.LockDocument())
-                {
-                    using (var tr = db.TransactionManager.StartTransaction())
-                    {
-                        int processedCount = BlockWipeoutLogic.Execute(db, tr, objectIds);
-
-                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
-                        var notifiedBtrs = new HashSet<ObjectId>();
-                        foreach (ObjectId blockRefId in objectIds)
-                        {
-                            var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef == null) continue;
-                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
-                            if (notifiedBtrs.Add(btrId))
-                            {
-                                blockRef.RecordGraphicsModified(true);
-                            }
-                        }
-
-                        tr.Commit();
-
-                        // Force AutoCAD vẽ lại màn hình
-                        ed.Regen();
-
-                        ed.WriteMessage($"\nHoàn tất! Đã tạo Wipeout cho {processedCount} block definition.");
-                    }
-                }
-            }
-            catch (System.Exception ex)
-            {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
+                ed.WriteMessage($"\nLỗi: {ex.Message}");
+                Debug.WriteLine($"[HatchWipeout] Command error: {ex}");
             }
         }
 
         /// <summary>
-        /// Lệnh XH: Chọn Block Reference → xóa toàn bộ Hatch/Wipeout trong Block Definition.
+        /// Đánh dấu graphics của các Block Definition liên quan cần vẽ lại
+        /// (mỗi definition chỉ được thông báo một lần).
         /// </summary>
-        [CommandMethod("XH")]
-        public void BlockRemoveHatchWipeoutCommand()
+        private static void NotifyBlockDefinitionsModified(Transaction tr, ObjectId[] blockRefIds)
         {
-            var doc = Application.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
-            var ed = doc.Editor;
-            var db = doc.Database;
-
-            try
+            var notifiedBtrs = new HashSet<ObjectId>();
+            foreach (ObjectId blockRefId in blockRefIds)
             {
-                ed.WriteMessage("\n>> Chọn các Block Reference để xóa Hatch/Wipeout: ");
-                var filter = new SelectionFilter(new[]
-                {
-                    new TypedValue((int)DxfCode.Start, "INSERT")
-                });
+                var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
+                if (blockRef == null) continue;
 
-                var selResult = ed.GetSelection(filter);
-                if (selResult.Status != PromptStatus.OK)
+                ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
+                if (notifiedBtrs.Add(btrId))
                 {
-                    ed.WriteMessage("\nKhông có đối tượng nào được chọn.");
-                    return;
+                    blockRef.RecordGraphicsModified(true);
                 }
-
-                var objectIds = selResult.Value.GetObjectIds();
-
-                using (DocumentLock docLock = doc.LockDocument())
-                {
-                    using (var tr = db.TransactionManager.StartTransaction())
-                    {
-                        int processedCount = BlockRemoveHatchWipeoutLogic.Execute(db, tr, objectIds);
-
-                        // Cập nhật hiển thị — chỉ 1 lần cho mỗi Block Definition duy nhất
-                        var notifiedBtrs = new HashSet<ObjectId>();
-                        foreach (ObjectId blockRefId in objectIds)
-                        {
-                            var blockRef = tr.GetObject(blockRefId, OpenMode.ForWrite) as BlockReference;
-                            if (blockRef == null) continue;
-                            ObjectId btrId = BlockGeometryHelper.GetEffectiveBlockTableRecordId(blockRef);
-                            if (notifiedBtrs.Add(btrId))
-                            {
-                                blockRef.RecordGraphicsModified(true);
-                            }
-                        }
-
-                        tr.Commit();
-
-                        // Force AutoCAD vẽ lại màn hình
-                        ed.Regen();
-
-                        ed.WriteMessage($"\nHoàn tất! Đã xóa Hatch/Wipeout khỏi {processedCount} block definition.");
-                    }
-                }
-            }
-            catch (System.Exception ex)
-            {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
             }
         }
     }
