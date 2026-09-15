@@ -43,8 +43,8 @@ namespace HatchWipeout.Logic
 
         /// <summary>
         /// Xử lý chính cho một BlockTableRecord:
-        /// Xóa toàn bộ Hatch và Wipeout trong block, bao gồm cả đối tượng
-        /// do plugin tạo và đối tượng có sẵn của người dùng.
+        /// Xóa Hatch và Wipeout có metadata của plugin; đồng thời hỗ trợ kết quả
+        /// phiên bản cũ trên các layer riêng của plugin.
         /// </summary>
         private static bool ProcessBlockRecord(BlockTableRecord blockRecord, Transaction tr)
         {
@@ -53,7 +53,7 @@ namespace HatchWipeout.Logic
             foreach (ObjectId entId in blockRecord)
             {
                 var ent = tr.GetObject(entId, OpenMode.ForRead) as Entity;
-                if (ent is Hatch || ent is Wipeout)
+                if ((ent is Hatch || ent is Wipeout) && IsOwnedResult(ent))
                 {
                     idsToErase.Add(entId);
                 }
@@ -71,6 +71,19 @@ namespace HatchWipeout.Logic
             }
 
             return true;
+        }
+
+        private static bool IsOwnedResult(Entity entity)
+        {
+            if (PluginMetadata.IsPluginResult(entity)) return true;
+
+            // Compatibility với kết quả do các phiên bản plugin cũ tạo trước khi có XData.
+            return (entity is Hatch &&
+                    string.Equals(entity.Layer, PluginConstants.HatchLayerName,
+                        System.StringComparison.OrdinalIgnoreCase)) ||
+                   (entity is Wipeout &&
+                    string.Equals(entity.Layer, PluginConstants.WipeoutLayerName,
+                        System.StringComparison.OrdinalIgnoreCase));
         }
     }
 }

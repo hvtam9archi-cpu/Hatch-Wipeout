@@ -44,8 +44,7 @@ namespace HatchWipeout.Logic
                     // Kiểm tra cancellation
                     if (BlockGeometryHelper.IsUserBreak())
                     {
-                        ed?.WriteMessage("\n  - Đã hủy bởi người dùng.");
-                        break;
+                        throw new OperationCanceledException("Người dùng đã hủy lệnh.");
                     }
 
                     progress.MeterProgress();
@@ -55,7 +54,7 @@ namespace HatchWipeout.Logic
 
                     // Caching: bỏ qua nếu block đã có Hatch trên layer TH_Hatch
                     if (BlockGeometryHelper.HasExistingResult<Hatch>(
-                        blockRecord, tr, "TH_Hatch"))
+                        blockRecord, tr, PluginConstants.HatchLayerName))
                     {
                         ed?.WriteMessage($"\n  - Block '{blockRecord.Name}' đã có Hatch, bỏ qua.");
                         continue;
@@ -98,23 +97,18 @@ namespace HatchWipeout.Logic
             {
                 // Bước 2: Discretization — chuyển tất cả Curve thành đoạn thẳng (adaptive)
                 sw.Restart();
-                List<Seg2d> segments = BoundaryEngine.DiscretizeCurves(allCurves);
-                ed.WriteMessage($"\n  - Discretize: {segments.Count} đoạn thẳng ({sw.ElapsedMilliseconds}ms).");
+                BoundaryPipelineResult pipeline = BoundaryPipeline.Extract(allCurves);
+                ed.WriteMessage($"\n  - Discretize/làm sạch: {pipeline.DiscretizedSegmentCount} đoạn thẳng ({sw.ElapsedMilliseconds}ms).");
 
-                if (segments.Count < 3)
+                if (pipeline.DiscretizedSegmentCount < 3)
                 {
                     ed.WriteMessage($"\n  - Không đủ đoạn thẳng để tạo đường bao.");
                     return false;
                 }
 
                 // Bước 3: Fragmentation — tìm giao điểm và bẻ gãy (Spatial Grid tối ưu)
-                sw.Restart();
-                List<Seg2d> fragmented = BoundaryEngine.FragmentAtIntersections(segments);
-                ed.WriteMessage($"\n  - Fragment: {fragmented.Count} đoạn sau bẻ gãy ({sw.ElapsedMilliseconds}ms).");
-
-                // Bước 4: Boundary Walk — truy vết biên ngoài cùng
-                sw.Restart();
-                List<List<Point2d>> boundaries = BoundaryEngine.FindAllOuterBoundaries(fragmented);
+                ed.WriteMessage($"\n  - Fragment: {pipeline.FragmentedSegmentCount} đoạn sau bẻ gãy.");
+                List<List<Point2d>> boundaries = pipeline.Boundaries;
 
                 if (boundaries.Count == 0)
                 {
@@ -134,7 +128,7 @@ namespace HatchWipeout.Logic
                     try
                     {
                         // Tạo Hatch từ Point2d qua Polyline trung gian có vòng đời an toàn.
-                        CreateSolidHatchFromBoundary(blockRecord, tr, db, data.Points);
+                        CreateSolidHatchFromBoundary(blockRecord, tr, db, data.Points, pipeline.Tolerance);
                         hatchCount++;
                     }
                     catch (System.Exception ex)
@@ -174,7 +168,8 @@ namespace HatchWipeout.Logic
         /// vì AutoCAD đánh giá boundary chính xác hơn khi trace từ Curve thực tế).
         /// </summary>
         private static void CreateSolidHatchFromBoundary(
-            BlockTableRecord blockRecord, Transaction tr, Database db, List<Point2d> boundary)
+            BlockTableRecord blockRecord, Transaction tr, Database db, List<Point2d> boundary,
+            double tolerance)
         {
             if (boundary == null || boundary.Count < 3)
                 throw new ArgumentException("Boundary Hatch phải có ít nhất 3 điểm.", nameof(boundary));
@@ -183,7 +178,12 @@ namespace HatchWipeout.Logic
             Polyline polyline = null;
             try
             {
-                ObjectId layerId = BlockGeometryHelper.GetOrCreateLayer(db, tr, "TH_Hatch");
+                List<Point2d> cleanBoundary = BoundarySanitizer.SanitizeBoundary(boundary, tolerance);
+                string invalidReason;
+                if (!BoundarySanitizer.IsValidSimpleBoundary(cleanBoundary, tolerance, out invalidReason))
+                    throw new ArgumentException("Boundary Hatch không hợp lệ: " + invalidReason + ".", nameof(boundary));
+
+                ObjectId layerId = BlockGeometryHelper.GetOrCreateLayer(db, tr, PluginConstants.HatchLayerName);
                 if (layerId.IsNull)
                     throw new InvalidOperationException("Không thể tạo hoặc mở layer TH_Hatch.");
 
@@ -198,11 +198,12 @@ namespace HatchWipeout.Logic
                 ObjectId hatchId = blockRecord.AppendEntity(hatch);
                 tr.AddNewlyCreatedDBObject(hatch, true);
                 hatch.Associative = false;
+                PluginMetadata.Attach(hatch, db, tr, PluginConstants.HatchResultKind);
 
                 // Tạo Polyline trung gian để AutoCAD đánh giá loop ổn định.
                 polyline = new Polyline();
-                for (int i = 0; i < boundary.Count; i++)
-                    polyline.AddVertexAt(i, boundary[i], 0, 0, 0);
+                for (int i = 0; i < cleanBoundary.Count; i++)
+                    polyline.AddVertexAt(i, cleanBoundary[i], 0, 0, 0);
                 polyline.Closed = true;
 
                 ObjectId curveId = blockRecord.AppendEntity(polyline);

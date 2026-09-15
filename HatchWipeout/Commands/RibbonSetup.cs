@@ -128,6 +128,20 @@ namespace HatchWipeout.Commands
                     Image = GetTextBitmap(16, "BW")
                 };
 
+                RibbonButton btnObjectToWipeout = new RibbonButton
+                {
+                    Id = "O2W_BTN",
+                    Text = "\nObject to Wipeout",
+                    ShowText = true,
+                    ShowImage = true,
+                    Size = RibbonItemSize.Large,
+                    Orientation = System.Windows.Controls.Orientation.Vertical,
+                    CommandParameter = "\x03\x03" + "O2W ",
+                    CommandHandler = _cmdHandler,
+                    LargeImage = GetTextBitmap(32, "O2W"),
+                    Image = GetTextBitmap(16, "O2W")
+                };
+
                 // Tạo Button XH
                 RibbonButton btnRemove = new RibbonButton
                 {
@@ -146,6 +160,8 @@ namespace HatchWipeout.Commands
                 rps.Items.Add(btnHatch);
                 rps.Items.Add(new RibbonSeparator());
                 rps.Items.Add(btnWipeout);
+                rps.Items.Add(new RibbonSeparator());
+                rps.Items.Add(btnObjectToWipeout);
                 rps.Items.Add(new RibbonSeparator());
                 rps.Items.Add(btnRemove);
                 rtb.Panels.Add(rp);

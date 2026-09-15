@@ -13,8 +13,10 @@ Block Reference được chọn.
 - `TH` — thu thập các Curve hiển thị trong block và nested block, tìm đường
   biên ngoài rồi tạo Solid Hatch trên layer `TH_Hatch`.
 - `TW` — dùng cùng Boundary Engine để tạo Wipeout trên layer `TH_Wipeout`.
-- `XH` — xóa toàn bộ Hatch/Wipeout trong block, bao gồm cả kết quả của plugin
-  và Hatch/Wipeout có sẵn của người dùng.
+- `O2W` — tạo Wipeout trực tiếp từ Circle, Ellipse hoặc LWPOLYLINE kín trong
+  current space; giữ layer nguồn và có tùy chọn xóa nguồn.
+- `XH` — chỉ xóa Hatch/Wipeout do plugin tạo trong block. Kết quả từ phiên bản
+  cũ được nhận diện bằng các layer `TH_Hatch` và `TH_Wipeout`.
 
 Mỗi block definition chỉ được xử lý một lần trong một lần chạy. Kết quả đã có
 trên layer tương ứng sẽ được giữ nguyên để tránh tạo trùng.
@@ -24,22 +26,22 @@ của chúng một cách an toàn mà vẫn bảo toàn từng trạng thái str
 
 ## Ribbon
 
-Plugin tự động thêm tab **TH Tools** với ba nút **Block Hatch**,
-**Block Wipeout** và **Xóa Hatch/Wipeout**.
+Plugin tự động thêm tab **TH Tools** với các nút **Block Hatch**,
+**Block Wipeout**, **Object to Wipeout** và **Xóa Hatch/Wipeout**.
 
 ## Build và đóng gói
 
 ```powershell
-dotnet build HatchWipeout\HatchWipeout.csproj -c Release
+dotnet build HatchWipeout\HatchWipeout.csproj -c Release -p:Platform=x64
 ```
 
 Sau khi build Release, biên dịch `setup.iss` bằng Inno Setup để tạo installer.
-Build thông thường cũng triển khai bundle vào thư mục
-`%AppData%\Autodesk\ApplicationPlugins\HatchWipeout.bundle`.
+Build thông thường không tự triển khai. Khi cần deploy bundle vào
+`%AppData%\Autodesk\ApplicationPlugins`, truyền `-p:DeployBundle=true`.
 
 Kiểm tra hồi quy và benchmark phần fragmentation ngoài AutoCAD:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
-  -File .\tools\Test-BoundaryEngine.ps1 -Configuration Release
+  -File .\tools\Test-BoundaryEngine.ps1 -Configuration Release -Platform x64
 ```

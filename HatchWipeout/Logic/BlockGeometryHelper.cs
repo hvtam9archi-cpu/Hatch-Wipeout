@@ -411,9 +411,12 @@ namespace HatchWipeout.Logic
             foreach (ObjectId id in blockRecord)
             {
                 var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                if (ent is T && !ent.IsErased &&
-                    string.Equals(ent.Layer, layerName, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                if (ent is T && !ent.IsErased)
+                {
+                    if (PluginMetadata.IsPluginResult(ent) ||
+                        string.Equals(ent.Layer, layerName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
             }
             return false;
         }
@@ -428,8 +431,9 @@ namespace HatchWipeout.Logic
             {
                 return HostApplicationServices.Current.UserBreak();
             }
-            catch
+            catch (System.Exception ex)
             {
+                Debug.WriteLine("[HatchWipeout] UserBreak check failed: " + ex);
                 return false;
             }
         }

@@ -3,13 +3,14 @@ param(
     [string]$Configuration = 'Release',
     [ValidateRange(1, 20)]
     [int]$Runs = 5,
+    [string]$Platform = 'x64',
     [string]$NuGetRoot
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$pluginPath = Join-Path $repoRoot "HatchWipeout\bin\$Configuration\HatchWipeout.dll"
+$pluginPath = Join-Path $repoRoot "HatchWipeout\bin\$Platform\$Configuration\HatchWipeout.dll"
 if (-not (Test-Path -LiteralPath $pluginPath)) {
     throw "Missing $pluginPath. Build the project before running this benchmark."
 }

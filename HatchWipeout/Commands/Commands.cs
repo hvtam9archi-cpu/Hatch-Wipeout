@@ -69,9 +69,14 @@ namespace HatchWipeout.Commands
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                ed.WriteMessage("\nĐã hủy. Không có thay đổi nào được lưu.");
+            }
             catch (System.Exception ex)
             {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
+                ed.WriteMessage($"\nLệnh TH thất bại: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine("[HatchWipeout] TH failed: " + ex);
             }
         }
         /// <summary>
@@ -130,14 +135,19 @@ namespace HatchWipeout.Commands
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                ed.WriteMessage("\nĐã hủy. Không có thay đổi nào được lưu.");
+            }
             catch (System.Exception ex)
             {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
+                ed.WriteMessage($"\nLệnh TW thất bại: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine("[HatchWipeout] TW failed: " + ex);
             }
         }
 
         /// <summary>
-        /// Lệnh XH: Chọn Block Reference → xóa toàn bộ Hatch/Wipeout trong Block Definition.
+        /// Lệnh XH: Chọn Block Reference → xóa Hatch/Wipeout do plugin tạo trong Block Definition.
         /// </summary>
         [CommandMethod("XH")]
         public void BlockRemoveHatchWipeoutCommand()
@@ -194,8 +204,72 @@ namespace HatchWipeout.Commands
             }
             catch (System.Exception ex)
             {
-                ed.WriteMessage($"\nLỗi: {ex.Message}\n{ex.StackTrace}");
+                ed.WriteMessage($"\nLệnh XH thất bại: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine("[HatchWipeout] XH failed: " + ex);
             }
         }
+
+        /// <summary>
+        /// Lệnh O2W: tạo Wipeout trực tiếp từ Circle, Ellipse hoặc LWPOLYLINE kín
+        /// trong current space. Kết quả giữ layer của đối tượng nguồn.
+        /// </summary>
+        [CommandMethod("O2W", CommandFlags.UsePickSet)]
+        public void ObjectToWipeoutCommand()
+        {
+            Document doc = Application.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+
+            Editor ed = doc.Editor;
+            Database db = doc.Database;
+            try
+            {
+                var filter = new SelectionFilter(new[]
+                {
+                    new TypedValue((int)DxfCode.Start, "CIRCLE,ELLIPSE,LWPOLYLINE")
+                });
+                var selectionOptions = new PromptSelectionOptions
+                {
+                    MessageForAdding = "\nChọn Circle, Ellipse hoặc Polyline kín: "
+                };
+                PromptSelectionResult selection = ed.GetSelection(selectionOptions, filter);
+                if (selection.Status == PromptStatus.Cancel) return;
+                if (selection.Status != PromptStatus.OK)
+                {
+                    ed.WriteMessage("\nKhông có đối tượng hợp lệ được chọn.");
+                    return;
+                }
+
+                var eraseOptions = new PromptKeywordOptions(
+                    "\nXóa đối tượng nguồn sau khi tạo Wipeout? [Có/Không] <Không>: ",
+                    "Có Không")
+                {
+                    AllowNone = true
+                };
+                eraseOptions.Keywords.Default = "Không";
+                PromptResult eraseResult = ed.GetKeywords(eraseOptions);
+                if (eraseResult.Status == PromptStatus.Cancel) return;
+                bool eraseSources = eraseResult.Status == PromptStatus.OK && eraseResult.StringResult == "Có";
+
+                using (DocumentLock documentLock = doc.LockDocument())
+                using (Transaction transaction = db.TransactionManager.StartTransaction())
+                {
+                    int createdCount = DirectWipeoutLogic.Execute(
+                        db, transaction, ed, selection.Value.GetObjectIds(), eraseSources);
+                    transaction.Commit();
+                    ed.Regen();
+                    ed.WriteMessage($"\nĐã tạo {createdCount} Wipeout.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                ed.WriteMessage("\nĐã hủy. Không có thay đổi nào được lưu.");
+            }
+            catch (System.Exception ex)
+            {
+                ed.WriteMessage($"\nLệnh O2W thất bại: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine("[HatchWipeout] O2W failed: " + ex);
+            }
+        }
+
     }
 }
