@@ -189,13 +189,19 @@ namespace HatchWipeout.Logic
             int n = pl.NumberOfVertices;
             if (n < 2) return;
             int limit = pl.Closed ? n : n - 1;
+            bool reverseBulges = pl.Normal.Z < 0;
 
             for (int i = 0; i < limit; i++)
             {
                 int j = (i + 1) % n;
-                var a = pl.GetPoint2dAt(i);
-                var b = pl.GetPoint2dAt(j);
+                // GetPoint2dAt trả về OCS. O2W cũng nhận polyline có normal -Z,
+                // nên lấy WCS trước khi chiếu XY và đảo chiều cung khi phản chiếu.
+                Point3d worldA = pl.GetPoint3dAt(i);
+                Point3d worldB = pl.GetPoint3dAt(j);
+                var a = new Point2d(worldA.X, worldA.Y);
+                var b = new Point2d(worldB.X, worldB.Y);
                 double bulge = pl.GetBulgeAt(i);
+                if (reverseBulges) bulge = -bulge;
 
                 if (Math.Abs(bulge) < Tol)
                 {
@@ -540,7 +546,7 @@ namespace HatchWipeout.Logic
 
         /// <summary>
         /// Finds all outer boundaries from a list of fragmented segments.
-        /// Each connected component produces one closed CCW boundary loop.
+        /// Each connected component produces closed CCW loops, splitting at shared vertices.
         /// Pipeline: Snap vertex → Dedup edges → Prune dangling (degree-1) → Sort adjacency by angle
         /// → Build O(1) adjLookup → Walk outer face (k+1 rule).
         /// </summary>
@@ -671,18 +677,21 @@ namespace HatchWipeout.Logic
                     startVertex, firstNext, adj, adjLookup, maxWalkSteps);
                 if (loop == null || loop.Count < 3) continue;
 
-                // Chuyển sang Point2d
-                var boundary = new List<Point2d>(loop.Count);
-                foreach (int loopVertex in loop)
-                    boundary.Add(new Point2d(
-                        pts[loopVertex * 2], pts[loopVertex * 2 + 1]));
+                // Outer face có thể đi qua cùng một đỉnh nhiều lần (các vùng
+                // chạm nhau hoặc nối bằng bridge). Tách thành các vòng đơn.
+                foreach (List<int> simpleLoop in SplitBoundaryWalk(loop))
+                {
+                    var boundary = new List<Point2d>(simpleLoop.Count);
+                    foreach (int loopVertex in simpleLoop)
+                        boundary.Add(new Point2d(
+                            pts[loopVertex * 2], pts[loopVertex * 2 + 1]));
 
-                // Đảm bảo CCW (signed area > 0)
-                double area = SignedArea(boundary);
-                if (Math.Abs(area) < Tol) continue;
-                if (area < 0) boundary.Reverse();
+                    double area = BoundarySanitizer.CalculateSignedArea(boundary);
+                    if (Math.Abs(area) < Tol) continue;
+                    if (area < 0) boundary.Reverse();
 
-                boundaries.Add(boundary);
+                    boundaries.Add(boundary);
+                }
             }
 
             return boundaries;
@@ -706,13 +715,6 @@ namespace HatchWipeout.Logic
             {
                 path.Add(curr);
 
-                // Đã khép kín vòng?
-                if (curr == startV)
-                {
-                    path.RemoveAt(path.Count - 1);
-                    return path;
-                }
-
                 var nb = adj[curr];
                 if (nb.Count < 2) return null; // Dead-end (không nên xảy ra sau pruning)
 
@@ -723,23 +725,47 @@ namespace HatchWipeout.Logic
 
                 // Quy tắc (k+1): cạnh kế tiếp trong sorted list = mặt phải = outer face
                 int next = nb[(k + 1) % nb.Count];
+
+                // Chỉ kết thúc khi quay lại cạnh có hướng ban đầu. startV có
+                // thể là điểm chung của nhiều vùng và xuất hiện giữa outer walk.
+                if (curr == startV && next == firstNext)
+                {
+                    path.RemoveAt(path.Count - 1);
+                    return path;
+                }
+
                 prev = curr;
                 curr = next;
             }
             return null; // Vượt quá giới hạn bước
         }
 
-        /// <summary>Tính diện tích có dấu (Shoelace). Dương = CCW, Âm = CW.</summary>
-        private static double SignedArea(List<Point2d> poly)
+        private static IEnumerable<List<int>> SplitBoundaryWalk(List<int> walk)
         {
-            double sum = 0;
-            int n = poly.Count;
-            for (int i = 0; i < n; i++)
+            var path = new List<int>();
+            var positions = new Dictionary<int, int>();
+            for (int i = 0; i <= walk.Count; i++)
             {
-                int j = (i + 1) % n;
-                sum += poly[i].X * poly[j].Y - poly[j].X * poly[i].Y;
+                int vertex = walk[i % walk.Count];
+                int previousIndex;
+                if (positions.TryGetValue(vertex, out previousIndex))
+                {
+                    int count = path.Count - previousIndex;
+                    if (count >= 3) yield return path.GetRange(previousIndex, count);
+
+                    // Vòng hai cạnh là bridge đi và về, không tạo diện tích.
+                    for (int j = path.Count - 1; j > previousIndex; j--)
+                    {
+                        positions.Remove(path[j]);
+                        path.RemoveAt(j);
+                    }
+                }
+                else
+                {
+                    positions.Add(vertex, path.Count);
+                    path.Add(vertex);
+                }
             }
-            return sum * 0.5;
         }
 
         // ════════════════════════════════════════════════════════════════

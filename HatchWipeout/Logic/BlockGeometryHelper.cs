@@ -319,7 +319,6 @@ namespace HatchWipeout.Logic
 
                 double minX = double.MaxValue, minY = double.MaxValue;
                 double maxX = double.MinValue, maxY = double.MinValue;
-                double area = 0;
                 int n = boundary.Count;
 
                 for (int i = 0; i < n; i++)
@@ -330,10 +329,8 @@ namespace HatchWipeout.Logic
                     if (pt.X > maxX) maxX = pt.X;
                     if (pt.Y > maxY) maxY = pt.Y;
 
-                    int j = (i + 1) % n;
-                    area += pt.X * boundary[j].Y - boundary[j].X * pt.Y;
                 }
-                area = Math.Abs(area * 0.5);
+                double area = Math.Abs(BoundarySanitizer.CalculateSignedArea(boundary));
 
                 dataList.Add(new BoundaryData
                 {

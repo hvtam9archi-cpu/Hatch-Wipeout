@@ -97,7 +97,6 @@ namespace HatchWipeout.Logic
                 return false;
             }
 
-            double twiceArea = 0;
             for (int i = 0; i < points.Count; i++)
             {
                 Point2d a = points[i];
@@ -107,10 +106,9 @@ namespace HatchWipeout.Logic
                     reason = "đường bao chứa cạnh có chiều dài bằng 0";
                     return false;
                 }
-                twiceArea += a.X * b.Y - b.X * a.Y;
             }
 
-            if (Math.Abs(twiceArea) <= tolerance * tolerance)
+            if (Math.Abs(CalculateSignedArea(points)) <= tolerance * tolerance * 0.5)
             {
                 reason = "đường bao có diện tích bằng 0";
                 return false;
@@ -132,6 +130,25 @@ namespace HatchWipeout.Logic
                 }
             }
             return true;
+        }
+
+        public static double CalculateSignedArea(IList<Point2d> points)
+        {
+            if (points == null || points.Count < 3) return 0;
+
+            // Tính theo gốc cục bộ để các tích tọa độ WCS lớn không triệt tiêu
+            // diện tích của hình nhỏ nằm xa gốc bản vẽ.
+            Point2d origin = points[0];
+            double twiceArea = 0;
+            for (int i = 1; i < points.Count - 1; i++)
+            {
+                double ax = points[i].X - origin.X;
+                double ay = points[i].Y - origin.Y;
+                double bx = points[i + 1].X - origin.X;
+                double by = points[i + 1].Y - origin.Y;
+                twiceArea += ax * by - bx * ay;
+            }
+            return twiceArea * 0.5;
         }
 
         private static bool SegmentsIntersect(Point2d a, Point2d b, Point2d c, Point2d d, double tolerance)

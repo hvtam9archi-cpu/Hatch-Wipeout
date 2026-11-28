@@ -30,8 +30,12 @@ if ([string]::IsNullOrWhiteSpace($NuGetRoot)) {
     $NuGetRoot = Join-Path $userProfile '.nuget\packages'
 }
 
-$coreAssembly = Join-Path $NuGetRoot 'autocad.net.core\24.3.0\lib\net47\AcCoreMgd.dll'
-$modelAssembly = Join-Path $NuGetRoot 'autocad.net.model\24.3.0\lib\net47\AcDbMgd.dll'
+$project = [xml](Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'HatchWipeout\HatchWipeout.csproj'))
+$apiPackage = $project.Project.ItemGroup.PackageReference | Where-Object { $_.Include -eq 'AutoCAD.NET' }
+$apiVersion = [string]$apiPackage.Version
+if ([string]::IsNullOrWhiteSpace($apiVersion)) { throw 'AutoCAD.NET package version is missing.' }
+$coreAssembly = Join-Path $NuGetRoot "autocad.net.core\$apiVersion\lib\net47\AcCoreMgd.dll"
+$modelAssembly = Join-Path $NuGetRoot "autocad.net.model\$apiVersion\lib\net47\AcDbMgd.dll"
 foreach ($assemblyPath in @($coreAssembly, $modelAssembly, $pluginPath)) {
     if (-not (Test-Path -LiteralPath $assemblyPath)) {
         throw "Missing assembly: $assemblyPath"

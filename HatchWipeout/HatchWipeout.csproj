@@ -9,25 +9,27 @@
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <PlatformTarget>x64</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
-    <DeployBundle Condition="'$(DeployBundle)' == ''">false</DeployBundle>
+    <DeployBundle Condition="'$(DeployBundle)' == ''">true</DeployBundle>
+    <BundleRoot Condition="'$(BundleRoot)' == ''">$(AppData)\Autodesk\ApplicationPlugins\HatchWipeout.bundle\</BundleRoot>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AutoCAD.NET" Version="24.3.0" ExcludeAssets="runtime" />
+    <PackageReference Include="AutoCAD.NET" Version="24.0.0" ExcludeAssets="runtime" />
   </ItemGroup>
 
   <!-- Auto deploy to ApplicationPlugins .bundle -->
   <Target Name="DeployToBundle" AfterTargets="Build" Condition="'$(DeployBundle)' == 'true'">
     <PropertyGroup>
-      <BundleRoot>$(AppData)\Autodesk\ApplicationPlugins\HatchWipeout.bundle\</BundleRoot>
-      <BundleContents>$(BundleRoot)Contents\</BundleContents>
+      <BundleContents>$(BundleRoot)\Contents\</BundleContents>
     </PropertyGroup>
     <MakeDir Directories="$(BundleContents)" />
     <ItemGroup>
-      <DeployFiles Include="$(OutputPath)**\*.*" />
-      <PackageContentsFile Include="$(ProjectDir)HatchWipeout.bundle\PackageContents.xml" Condition="Exists('$(ProjectDir)HatchWipeout.bundle\PackageContents.xml')" />
+      <DeployFiles Include="$(TargetDir)**\*.*"
+                   Exclude="$(TargetDir)AcMgd.dll;$(TargetDir)AcDbMgd.dll;$(TargetDir)AcCoreMgd.dll;$(TargetDir)AdWindows.dll" />
+      <PackageContentsFile Include="$(ProjectDir)HatchWipeout.bundle\PackageContents.xml" />
     </ItemGroup>
     <Copy SourceFiles="@(DeployFiles)" DestinationFolder="$(BundleContents)%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(PackageContentsFile)" DestinationFolder="$(BundleRoot)" SkipUnchangedFiles="true" />
+    <Message Text="Updated AutoCAD bundle: $(BundleRoot)" Importance="high" />
   </Target>
 </Project>

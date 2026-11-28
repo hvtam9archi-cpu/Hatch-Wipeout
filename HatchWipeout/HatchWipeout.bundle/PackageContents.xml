@@ -11,19 +11,27 @@
 
   <CompanyDetails Name="TamHoang" />
 
-  <RuntimeRequirements
-    OS="Win64"
-    Platform="AutoCAD"
-    SeriesMin="R24.3"
-    SeriesMax="R24.3" />
-
   <Components>
+    <!-- Build against the AutoCAD 2021 API for compatibility through 2024. -->
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="AutoCAD"
+      SeriesMin="R24.0"
+      SeriesMax="R24.3" />
     <ComponentEntry
       AppName="HatchWipeout"
+      AppType=".Net"
       ModuleName="./Contents/HatchWipeout.dll"
       AppDescription="Plugin tạo Hatch Solid và Wipeout theo đường biên của Block"
       LoadOnAutoCADStartup="True"
+      LoadOnAppearance="True"
       LoadOnCommandInvocation="True">
+      <Commands GroupName="HATCHWIPEOUT_COMMANDS">
+        <Command Global="TH" Local="TH" />
+        <Command Global="TW" Local="TW" />
+        <Command Global="O2W" Local="O2W" />
+        <Command Global="XH" Local="XH" />
+      </Commands>
     </ComponentEntry>
   </Components>
 </ApplicationPackage>
